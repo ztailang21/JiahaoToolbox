@@ -1,0 +1,872 @@
+use std::{
+    cell::{Cell, RefCell},
+    env, fs, io,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+    sync::mpsc,
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::*, Graphics::Gdi::*,
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Threading::*},
+    UI::{Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent}, HiDpi::*,
+        Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+use crate::{Instance, config, dialog, draw::{Canvas, scale}, eco::{self, RestoreResult}, guard,
+    pages::{self, Action, HEIGHT, Hit, Model, Page, WIDTH}, win::{self, wide}};
+
+const CLASS: &str = "JiahaoToolboxRust";
+const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const EX_STYLE: u32 = WS_EX_APPWINDOW;
+const TRAY: u32 = WM_APP + 1;
+const FOCUS_CHANGED: u32 = WM_APP + 2;
+const GUARD_DONE: u32 = WM_APP + 3;
+const WATCH_TIMER: usize = 1;
+const FOREGROUND_TIMER: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardJobKind {
+    Refresh,
+    DisableDefender,
+    EnableDefender,
+    AddExclusion,
+    DisableUpdates,
+    EnableUpdates,
+    RepairUpdates,
+    SetSac,
+    RestoreAllDefaults,
+}
+
+struct GuardJobDone {
+    kind: GuardJobKind,
+    result: Option<guard::OpResult>,
+    guard: guard::Guard,
+}
+
+thread_local! { static FOCUS_TARGET: Cell<HWND> = const { Cell::new(null_mut()) }; }
+
+unsafe extern "system" fn foreground_event(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    FOCUS_TARGET.with(|target| {
+        if !target.get().is_null() { unsafe { PostMessageW(target.get(), FOCUS_CHANGED, 0, 0) }; }
+    });
+}
+
+pub struct Window {
+    pub model: Model,
+    preview: bool,
+    hwnd: HWND,
+    dpi: u32,
+    canvas: Option<Canvas>,
+    hits: Vec<Hit>,
+    mutex: Option<Instance>,
+    restore_message: u32,
+    taskbar_message: u32,
+    hook: HWINEVENTHOOK,
+    tray: bool,
+    loading_ui: bool,
+    guard_rx: Option<mpsc::Receiver<GuardJobDone>>,
+}
+
+impl Window {
+    pub fn new(model: Model, preview: bool, mutex: Option<Instance>, restore_message: u32) -> Self {
+        Self { model, preview, mutex, restore_message, hwnd:null_mut(), dpi:96, canvas:None,
+            hits:Vec::new(), taskbar_message:0, hook:null_mut(), tray:false, loading_ui:false, guard_rx:None }
+    }
+
+    pub fn start(&mut self, tray: bool, resume: bool) {
+        unsafe {
+            self.taskbar_message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            if self.model.admin && self.restore_message != 0 {
+                ChangeWindowMessageFilterEx(self.hwnd,self.restore_message,MSGFLT_ALLOW,null_mut());
+            }
+            FOCUS_TARGET.with(|target| target.set(self.hwnd));
+            self.hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,
+                null_mut(),Some(foreground_event),0,0,WINEVENT_OUTOFCONTEXT);
+        }
+        self.add_tray();
+        if resume || (self.model.config.auto_start_watcher || tray) && self.model.config.apps.iter().any(|a| a.enabled) {
+            self.watch(true);
+        }
+        if !tray || !self.tray { self.show(); }
+    }
+
+    pub fn finish(&mut self) {
+        if self.mutex.is_some() { self.restore(None); self.shutdown(); }
+    }
+
+    pub fn render(&mut self) -> io::Result<&Canvas> {
+        if self.canvas.is_none() { self.canvas = Some(Canvas::new(self.dpi, WIDTH, HEIGHT)?); }
+        let canvas = self.canvas.as_ref().unwrap();
+        self.loading_ui = true;
+        self.hits = pages::draw(canvas, &self.model);
+        self.loading_ui = false;
+        Ok(canvas)
+    }
+
+    fn invalidate(&self) { unsafe { InvalidateRect(self.hwnd, null(), 0) }; }
+
+    fn hit(&self, lparam: LPARAM) -> Option<Action> {
+        let x = (lparam as i16 as i32) * 96 / self.dpi as i32;
+        let y = ((lparam >> 16) as i16 as i32) * 96 / self.dpi as i32;
+        self.hits.iter().rev().find(|hit| hit.0.has(x,y)).map(|hit| hit.1)
+    }
+
+    fn eco_log(&mut self, text: &str) { Model::log(&mut self.model.eco_log, text); }
+    fn guard_log(&mut self, text: &str) { Model::log(&mut self.model.guard_log, text); }
+
+    fn save(&mut self) {
+        if let Err(error) = self.model.store.save(&self.model.config) {
+            self.eco_log(&format!("保存配置失败：{error}"));
+            if self.model.page != Page::Eco {
+                win::message(self.hwnd, &format!("保存配置失败：{error}"), MB_OK | MB_ICONWARNING);
+            }
+        }
+    }
+
+    fn refresh_eco(&mut self) {
+        if let Err(error) = self.model.eco.refresh(&self.model.config) {
+            self.eco_log(&format!("进程状态刷新失败：{error}"));
+        }
+    }
+
+    fn pass(&mut self, only: Option<usize>, trim: bool) {
+        let before = self.model.config.apps.clone();
+        match self.model.eco.apply(&mut self.model.config, only, trim) {
+            Ok(logs) => {
+                for log in logs { self.eco_log(&log); }
+                if before != self.model.config.apps { self.save(); }
+            }
+            Err(error) => self.eco_log(&format!("扫描失败：{error}")),
+        }
+        self.invalidate();
+    }
+
+    fn restore(&mut self, only: Option<usize>) -> RestoreResult {
+        let id = only.and_then(|i| self.model.config.apps.get(i)).map(|app| app.id.as_str());
+        let matches = match only {
+            Some(index) => self.model.eco.matches.get(index).cloned().unwrap_or_default(),
+            None => self.model.eco.matches.iter().flatten().cloned().collect(),
+        };
+        let result = self.model.eco.restore(id, &matches);
+        self.eco_log(&result.summary());
+        result
+    }
+
+    fn timer(&self) {
+        unsafe {
+            KillTimer(self.hwnd, WATCH_TIMER);
+            if self.model.watching {
+                SetTimer(self.hwnd, WATCH_TIMER, (self.model.config.poll_interval_seconds as u32).saturating_mul(1000), None);
+            }
+        }
+    }
+
+    fn watch(&mut self, watching: bool) {
+        if self.model.watching == watching { return; }
+        self.model.watching = watching;
+        self.timer();
+        self.tray_update(None);
+        if watching {
+            self.eco_log("已开启后台自动效率监控。");
+            self.pass(None, false);
+        } else { self.eco_log("已停止后台自动效率监控。"); }
+    }
+
+    fn tray_data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize:size_of::<NOTIFYICONDATAW>() as u32, hWnd:self.hwnd,uID:1,..unsafe { zeroed() }
+        }
+    }
+
+    fn add_tray(&mut self) {
+        let mut data = self.tray_data();
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = TRAY;
+        data.hIcon = icon();
+        copy_text(&mut data.szTip,"嘉豪工具箱");
+        self.tray = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+        self.tray_update(None);
+    }
+
+    fn tray_update(&self, info: Option<&str>) {
+        if !self.tray { return; }
+        let mut data = self.tray_data();
+        data.uFlags = NIF_TIP;
+        copy_text(&mut data.szTip, if self.model.watching { "嘉豪工具箱（效率监控运行中）" } else { "嘉豪工具箱" });
+        if let Some(info) = info {
+            data.uFlags |= NIF_INFO;
+            data.dwInfoFlags = NIIF_INFO;
+            copy_text(&mut data.szInfoTitle, "嘉豪工具箱");
+            copy_text(&mut data.szInfo, info);
+        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    fn show(&self) {
+        unsafe {
+            ShowWindow(self.hwnd, if IsIconic(self.hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+            SetForegroundWindow(self.hwnd);
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        unsafe {
+            KillTimer(self.hwnd, WATCH_TIMER);
+            KillTimer(self.hwnd, FOREGROUND_TIMER);
+            if !self.hook.is_null() {
+                UnhookWinEvent(self.hook);
+                self.hook = null_mut();
+            }
+            FOCUS_TARGET.with(|target| target.set(null_mut()));
+            if self.tray {
+                Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+                self.tray = false;
+            }
+        }
+        self.mutex.take();
+    }
+
+    fn exit(&mut self) {
+        let result = self.restore(None);
+        if !result.failures.is_empty()
+            && win::message(self.hwnd, &format!("{}\n\n仍然退出？",result.summary()), MB_YESNO | MB_ICONWARNING) != IDYES {
+            return;
+        }
+        self.shutdown();
+        unsafe { PostQuitMessage(0) };
+    }
+
+    fn restart_elevated(&mut self) {
+        self.restart_elevated_to(self.model.page, None);
+    }
+
+    fn restart_elevated_to(&mut self, target_page: Page, prompt: Option<&str>) {
+        if self.model.admin { return; }
+        let msg = prompt.unwrap_or("以管理员身份重启嘉豪工具箱？");
+        if win::message(self.hwnd, msg, MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+        let result = self.restore(None);
+        if !result.failures.is_empty() {
+            win::message(self.hwnd, &result.summary(), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        let mut args = format!("--page={} --wait-pid={}", target_page.key(), unsafe { GetCurrentProcessId() });
+        if self.model.watching { args.push_str(" --resume-eco"); }
+        match env::current_exe().and_then(|exe| win::shell(self.hwnd, "runas", exe, &args)) {
+            Ok(true) => {
+                self.shutdown();
+                unsafe { PostQuitMessage(0) };
+            }
+            Ok(false) => { if self.model.watching { self.pass(None, false); } }
+            Err(error) => { win::message(self.hwnd, &format!("管理员重启失败：{error}"), MB_OK | MB_ICONWARNING); }
+        }
+    }
+
+    fn ensure_admin_for_guard(&mut self, action_name: &str) -> bool {
+        if self.model.admin { return true; }
+        let msg = format!(
+            "执行「{action_name}」需要管理员权限。\n\n是否立即以管理员身份重启「嘉豪工具箱」并自动回到「防护与更新」页面？"
+        );
+        self.restart_elevated_to(Page::Guard, Some(&msg));
+        false
+    }
+
+    fn spawn_guard_job<F>(&mut self, kind: GuardJobKind, start_log: Option<&str>, work: F)
+    where
+        F: FnOnce() -> Option<guard::OpResult> + Send + 'static,
+    {
+        if self.model.guard_busy { return; }
+        self.model.guard_busy = true;
+        if let Some(msg) = start_log {
+            self.guard_log(msg);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.guard_rx = Some(rx);
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let result = work();
+            let fresh = guard::Guard::read();
+            let _ = tx.send(GuardJobDone { kind, result, guard: fresh });
+            unsafe { PostMessageW(hwnd_raw as HWND, GUARD_DONE, 0, 0) };
+        });
+        self.invalidate();
+    }
+
+    fn poll_guard_done(&mut self) {
+        let Some(rx) = self.guard_rx.as_ref() else { return; };
+        let Ok(done) = rx.try_recv() else { return; };
+        self.guard_rx = None;
+        self.model.guard_busy = false;
+        self.model.guard = done.guard;
+
+        if done.kind == GuardJobKind::Refresh {
+            let summary = format!(
+                "[成功] 已刷新状态：Defender={} | 更新={} | SAC={}",
+                self.model.guard.defender.summary,
+                self.model.guard.update.summary,
+                self.model.guard.sac.summary
+            );
+            self.guard_log(&summary);
+            self.invalidate();
+            return;
+        }
+
+        if let Some(res) = done.result {
+            for line in &res.logs {
+                self.guard_log(line);
+            }
+            if !res.message.is_empty() && !matches!(done.kind, GuardJobKind::AddExclusion | GuardJobKind::RestoreAllDefaults) {
+                self.guard_log(&format!("[{}] {}", if res.success { "完成" } else { "失败" }, res.message));
+            }
+            self.invalidate();
+
+            if res.requires_tamper_disable {
+                if win::message(
+                    self.hwnd,
+                    "检测到系统已开启「篡改保护」，必须先在 Windows 安全中心手动关闭后才能停用 Defender。\n\n是否立即打开安全中心设置页面？",
+                    MB_YESNO | MB_ICONWARNING,
+                ) == IDYES
+                {
+                    self.launch_guard("安全中心篡改保护设置", "windowsdefender://threatsettings", Some("ms-settings:windowsdefender"));
+                }
+            } else if done.kind == GuardJobKind::SetSac {
+                win::message(
+                    self.hwnd,
+                    &res.message,
+                    MB_OK | if res.success { MB_ICONINFORMATION } else { MB_ICONWARNING },
+                );
+            } else if done.kind == GuardJobKind::RestoreAllDefaults || res.reboot_recommended {
+                win::message(self.hwnd, &res.message, MB_OK | MB_ICONINFORMATION);
+            }
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn add(&mut self, app: config::App) {
+        let existing = self.model.config.apps.iter().position(|item| {
+            (!item.install_dir.is_empty() && eco::normalize(&item.install_dir).to_lowercase() == eco::normalize(&app.install_dir).to_lowercase())
+                || (item.install_dir.is_empty() && (item.primary_exe.eq_ignore_ascii_case(&app.primary_exe)
+                    || config::contains_exe(&item.known_exes, &app.primary_exe)))
+        });
+        let name = app.display_name.clone();
+        let index = if let Some(i) = existing {
+            let current = &mut self.model.config.apps[i];
+            current.enabled = true;
+            if current.install_dir.is_empty() { current.install_dir = app.install_dir; }
+            for exe in app.known_exes {
+                if !config::contains_exe(&current.known_exes, &exe) { current.known_exes.push(exe); }
+            }
+            i
+        } else {
+            self.model.config.apps.push(app);
+            self.model.config.apps.len() - 1
+        };
+        self.model.selected = Some(index);
+        self.model.offset = index.saturating_sub(9);
+        self.eco_log(&format!("已添加：{name}"));
+    }
+
+    fn set_config(&mut self, action: Action) {
+        match action {
+            Action::MinTray => self.model.config.minimize_to_tray_on_close ^= true,
+            Action::AutoWatch => self.model.config.auto_start_watcher ^= true,
+            Action::Foreground => self.model.config.enable_foreground_exemption ^= true,
+            Action::Trim => self.model.config.enable_idle_memory_trim ^= true,
+            Action::Efficiency => self.model.config.enable_efficiency_mode ^= true,
+            _ => return,
+        }
+        self.save();
+        if self.model.watching && matches!(action, Action::Foreground | Action::Efficiency) { self.pass(None, false); }
+    }
+
+    fn action(&mut self, action: Action) {
+        if self.loading_ui || self.preview { return; }
+        match action {
+            Action::Nav(page) => {
+                self.model.page = page;
+                self.model.focus = None;
+                if page == Page::Eco { self.refresh_eco(); }
+            }
+            Action::Refresh => {
+                self.refresh_eco();
+                self.spawn_guard_job(GuardJobKind::Refresh, None, || None);
+            }
+            Action::Elevate => self.restart_elevated(),
+            Action::ToggleWatch => self.watch(!self.model.watching),
+            Action::Select(index) => self.model.selected = Some(index),
+            Action::EcoScrollPage(delta) => {
+                self.model.offset = self.model.offset.saturating_add_signed(delta as isize)
+                    .min(self.model.config.apps.len().saturating_sub(10));
+            }
+            Action::Enable(index) if index < self.model.config.apps.len() => {
+                if self.model.config.apps[index].enabled { self.restore(Some(index)); }
+                self.model.config.apps[index].enabled ^= true;
+                self.model.selected = Some(index);
+                self.changed_apps();
+            }
+            Action::PickRunning => match eco::scan_running() {
+                Ok(candidates) => {
+                    let items = dialog::pick(self.hwnd, self.dpi, candidates);
+                    if !items.is_empty() {
+                        for app in items { self.add(app); }
+                        self.changed_apps();
+                    }
+                }
+                Err(error) => { win::message(self.hwnd,&format!("应用扫描失败：{error}"),MB_OK | MB_ICONWARNING); }
+            },
+            Action::PickFile => match win::choose_executable(self.hwnd)
+                .and_then(|path| path.map(|path| eco::app_for_path(&path)).transpose()) {
+                Ok(Some(app)) => { self.add(app); self.changed_apps(); }
+                Ok(None) => {}
+                Err(error) => { win::message(self.hwnd,&error.to_string(),MB_OK | MB_ICONWARNING); }
+            },
+            Action::Details => {
+                if let Some(i) = self.model.selected.filter(|&i| i < self.model.config.apps.len()) {
+                    self.refresh_eco();
+                    match dialog::details(self.hwnd, self.dpi, &self.model, i) {
+                        dialog::Result::Apply => self.pass(Some(i), false),
+                        dialog::Result::Restore => { self.restore(Some(i)); self.refresh_eco(); }
+                        _ => {}
+                    }
+                }
+            }
+            Action::Remove => {
+                if let Some(i) = self.model.selected.filter(|&i| i < self.model.config.apps.len())
+                    && win::message(self.hwnd,"移除选中的应用？",MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    let restored = self.restore(Some(i));
+                    if restored.failures.is_empty() {
+                        self.model.config.apps.remove(i);
+                        self.model.selected = None;
+                        self.model.offset = self.model.offset.min(self.model.config.apps.len().saturating_sub(10));
+                        self.save();
+                    }
+                    self.refresh_eco();
+                }
+            }
+            Action::Apply => self.pass(None, false),
+            Action::Restore => { self.watch(false); self.restore(None); self.refresh_eco(); }
+            Action::Priority => {
+                let choice = popup(self.hwnd, &[(1,"低 (Idle)"),(2,"低于正常 (Below Normal)"),(3,"正常 (Normal)")]);
+                if let Some(priority) = ["idle","below_normal","normal"].get(choice.wrapping_sub(1) as usize) {
+                    self.model.config.priority_class = (*priority).into();
+                    self.save();
+                    if self.model.watching { self.pass(None, false); }
+                }
+            }
+            Action::Poll => {
+                let choices: Vec<_> = (2..=30).map(|i| (i,i.to_string())).collect();
+                let items: Vec<_> = choices.iter().map(|(id,s)| (*id,s.as_str())).collect();
+                let interval = popup(self.hwnd,&items);
+                if interval > 0 {
+                    self.model.config.poll_interval_seconds = interval as i32;
+                    self.timer();
+                    self.save();
+                }
+            }
+            Action::MinTray | Action::AutoWatch | Action::Foreground | Action::Trim | Action::Efficiency => self.set_config(action),
+            Action::Autostart => {
+                if let Err(error) = win::set_autostart(!self.model.autostart) {
+                    win::message(self.hwnd, &format!("处理自启项失败：{error}"), MB_OK | MB_ICONWARNING);
+                }
+                self.model.autostart = win::autostart();
+            }
+            Action::OpenDir => {
+                let folder = self.model.store.path.parent().unwrap();
+                if let Err(error) = fs::create_dir_all(folder).and_then(|()| win::shell(self.hwnd,"open",folder,"")) {
+                    win::message(self.hwnd,&error.to_string(), MB_OK | MB_ICONWARNING);
+                }
+            }
+            Action::Import => self.import(),
+            Action::ToggleProtectServices => {
+                self.model.config.protect_services ^= true;
+                self.save();
+            }
+            Action::ToggleHideTrayIcon => {
+                self.model.config.hide_tray_icon ^= true;
+                self.save();
+            }
+            Action::ToggleDisableStore => {
+                self.model.config.disable_store_install_service ^= true;
+                self.save();
+            }
+            Action::DisableDefender => {
+                if self.ensure_admin_for_guard("停用 Defender") {
+                    self.spawn_guard_job(
+                        GuardJobKind::DisableDefender,
+                        Some("[执行] 开始停用 Microsoft Defender..."),
+                        || Some(guard::disable_defender()),
+                    );
+                }
+            }
+            Action::EnableDefender => {
+                if self.ensure_admin_for_guard("启用 Defender") {
+                    self.spawn_guard_job(
+                        GuardJobKind::EnableDefender,
+                        Some("[执行] 开始恢复启用 Microsoft Defender..."),
+                        || Some(guard::enable_defender()),
+                    );
+                }
+            }
+            Action::AddExclusion => {
+                if self.ensure_admin_for_guard("加入 Defender 排除项") {
+                    self.spawn_guard_job(
+                        GuardJobKind::AddExclusion,
+                        Some("[执行] 正在将当前程序目录加入 Defender 排除列表..."),
+                        || Some(guard::add_self_to_exclusions()),
+                    );
+                }
+            }
+            Action::DisableUpdates => {
+                if self.ensure_admin_for_guard("禁用 Windows 更新") {
+                    let opts = guard::UpdateOptions {
+                        protect_services: self.model.config.protect_services,
+                        disable_store_install_service: self.model.config.disable_store_install_service,
+                        hide_tray_icon: self.model.config.hide_tray_icon,
+                    };
+                    let msg = format!(
+                        "[执行] 开始禁用 Windows 自动更新（锁定={}，禁用微软商店={}）...",
+                        if opts.protect_services { "开" } else { "关" },
+                        if opts.disable_store_install_service { "是" } else { "否" }
+                    );
+                    self.spawn_guard_job(GuardJobKind::DisableUpdates, Some(&msg), move || {
+                        Some(guard::disable_updates(opts))
+                    });
+                }
+            }
+            Action::EnableUpdates => {
+                if self.ensure_admin_for_guard("启用 Windows 更新") {
+                    self.spawn_guard_job(
+                        GuardJobKind::EnableUpdates,
+                        Some("[执行] 开始恢复启用 Windows 自动更新..."),
+                        || Some(guard::enable_updates()),
+                    );
+                }
+            }
+            Action::RepairUpdates => {
+                if self.ensure_admin_for_guard("修复 Windows 更新服务") {
+                    self.spawn_guard_job(
+                        GuardJobKind::RepairUpdates,
+                        Some("[执行] 开始全面修复 Windows 更新服务、权限与计划任务..."),
+                        || Some(guard::repair_updates()),
+                    );
+                }
+            }
+            Action::DisableSac => {
+                if self.ensure_admin_for_guard("关闭智能应用控制")
+                    && win::message(
+                        self.hwnd,
+                        "确定要关闭「智能应用控制（Smart App Control）」吗？\n\n注意：\n1. 修改后需要重启电脑才能生效。\n2. 部分 Windows 11 版本关闭后可能无法直接在安全中心界面重新开启。",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    ) == IDYES
+                {
+                    self.spawn_guard_job(
+                        GuardJobKind::SetSac,
+                        Some("[执行] 正在关闭智能应用控制..."),
+                        || Some(guard::set_smart_app_control(0)),
+                    );
+                }
+            }
+            Action::EvalSac => {
+                if self.ensure_admin_for_guard("设置智能应用控制评估模式")
+                    && win::message(
+                        self.hwnd,
+                        "将尝试把智能应用控制策略设为「评估模式 (2)」，需重启电脑验证是否生效（取决于当前 Win11 版本限制）。\n\n是否继续？",
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    ) == IDYES
+                {
+                    self.spawn_guard_job(
+                        GuardJobKind::SetSac,
+                        Some("[执行] 正在将智能应用控制设为评估模式..."),
+                        || Some(guard::set_smart_app_control(2)),
+                    );
+                }
+            }
+            Action::RestoreAllDefaults => {
+                if self.ensure_admin_for_guard("一键恢复默认配置")
+                    && win::message(
+                        self.hwnd,
+                        "即将一键恢复以下默认系统配置：\n• 启用并修复 Windows 自动更新（含微软商店安装服务）\n• 启用 Microsoft Defender 服务、驱动与策略\n\n（智能应用控制将保持现状不强行改动）\n\n是否继续？",
+                        MB_YESNO | MB_ICONQUESTION,
+                    ) == IDYES
+                {
+                    self.spawn_guard_job(GuardJobKind::RestoreAllDefaults, None, || {
+                        Some(guard::restore_all_defaults())
+                    });
+                }
+            }
+            Action::Defender => self.launch_guard("Windows 安全中心","windowsdefender://",Some("ms-settings:windowsdefender")),
+            Action::Update => self.launch_guard("Windows 更新","ms-settings:windowsupdate",Some("control.exe")),
+            Action::Services => self.launch_guard("服务管理","services.msc",None),
+            Action::Tasks => self.launch_guard("任务计划程序","taskschd.msc",None),
+            Action::Troubleshoot => self.launch_guard("疑难解答","ms-settings:troubleshoot",Some("control.exe")),
+            Action::SmartApp => self.launch_guard("智能应用控制","windowsdefender://smartapp",Some("ms-settings:windowsdefender")),
+            Action::Copy => {
+                let text = self.model.guard_log.iter().cloned().collect::<Vec<_>>().join("\r\n");
+                if let Err(error) = copy_clipboard(self.hwnd,&text) { self.guard_log(&error.to_string()); }
+            }
+            Action::Clear => self.model.guard_log.clear(),
+            _ => {}
+        }
+        self.invalidate();
+    }
+
+    fn changed_apps(&mut self) {
+        self.save();
+        if self.model.watching { self.pass(None, false); } else { self.refresh_eco(); }
+    }
+
+    fn import(&mut self) {
+        if win::message(self.hwnd, "导入旧版效率配置？导入的应用列表将替换当前列表。", MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+        let mut config = self.model.config.clone();
+        match self.model.store.import_eco(&mut config) {
+            Ok(count) if self.restore(None).failures.is_empty() => {
+                self.model.config = config;
+                self.model.selected = None;
+                self.model.offset = 0;
+                self.timer();
+                self.changed_apps();
+                win::message(self.hwnd,&format!("已导入旧版效率配置（{count} 个应用）。"),MB_OK | MB_ICONINFORMATION);
+            }
+            Ok(_) => { win::message(self.hwnd,"部分进程还原失败，导入已取消。",MB_OK | MB_ICONWARNING); }
+            Err(error) => { win::message(self.hwnd,&error.to_string(),MB_OK | MB_ICONWARNING); }
+        }
+    }
+
+    fn launch_guard(&mut self, label: &str, target: &str, fallback: Option<&str>) {
+        let result = win::shell(self.hwnd,"open",target,"").or_else(|error| {
+            fallback.map_or(Err(error), |target| win::shell(self.hwnd,"open",target,""))
+        });
+        match result {
+            Ok(true) => self.guard_log(&format!("已打开{label}。")),
+            Ok(false) => {},
+            Err(error) => self.guard_log(&format!("打开{label}失败：{error}")),
+        }
+    }
+
+    fn tray_menu(&mut self) {
+        let toggle = if self.model.watching { "停止后台效率监控" } else { "开启后台效率监控" };
+        match popup(self.hwnd,&[(1,"显示嘉豪工具箱"),(2,toggle),(3,"打开防护与更新"),(0,""),(4,"退出嘉豪工具箱")]) {
+            1 => self.show(),
+            2 => self.action(Action::ToggleWatch),
+            3 => { self.action(Action::Nav(Page::Guard)); self.show(); }
+            4 => self.exit(),
+            _ => {}
+        }
+    }
+}
+
+fn copy_text(buffer: &mut [u16], text: &str) {
+    let size = buffer.len().saturating_sub(1);
+    for (i,c) in text.encode_utf16().take(size).enumerate() { buffer[i] = c; }
+}
+
+fn popup(owner: HWND, entries: &[(u32,&str)]) -> u32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() { return 0; }
+        for &(id,label) in entries {
+            AppendMenuW(menu, if id == 0 { MF_SEPARATOR } else { MF_STRING }, id as usize, wide(label).as_ptr());
+        }
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos);
+        SetForegroundWindow(owner);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pos.x,pos.y,0,owner,null());
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        choice as u32
+    }
+}
+
+fn copy_clipboard(owner: HWND, text: &str) -> io::Result<()> {
+    unsafe {
+        if OpenClipboard(owner) == 0 { return Err(io::Error::last_os_error()); }
+        let result = (|| {
+            let data = wide(text);
+            let memory = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+            if memory.is_null() { return Err(io::Error::last_os_error()); }
+            let dst = GlobalLock(memory).cast::<u16>();
+            if dst.is_null() {
+                GlobalFree(memory);
+                return Err(io::Error::last_os_error());
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(),dst,data.len());
+            GlobalUnlock(memory);
+            if EmptyClipboard() == 0 || SetClipboardData(13, memory).is_null() {
+                let error = io::Error::last_os_error();
+                GlobalFree(memory);
+                return Err(error);
+            }
+            Ok(())
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+fn icon() -> HICON {
+    unsafe { LoadIconW(GetModuleHandleW(null()), 1usize as *const u16) }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_NCCREATE {
+        unsafe {
+            let create = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Window>;
+    if !ptr.is_null() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(mut state) = unsafe { &*ptr }.try_borrow_mut() {
+                return handle(&mut state,hwnd,message,wparam,lparam);
+            }
+            None
+        }));
+        match result {
+            Ok(Some(value)) => return value,
+            Err(_) => {
+                unsafe { PostQuitMessage(1) };
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd,message,wparam,lparam) }
+}
+
+fn handle(state: &mut Window, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if message != 0 && message == state.restore_message && !state.preview {
+        state.show();
+        return Some(0);
+    }
+    if message != 0 && message == state.taskbar_message && !state.preview {
+        state.tray = false;
+        state.add_tray();
+        return Some(0);
+    }
+    unsafe {
+        match message {
+            WM_ERASEBKGND => return Some(1),
+            WM_PAINT => {
+                let mut paint: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(hwnd,&mut paint);
+                if let Ok(canvas) = state.render() { canvas.blit(dc); }
+                EndPaint(hwnd,&paint);
+            }
+            WM_DPICHANGED => {
+                state.dpi = wparam as u16 as u32;
+                state.canvas = None;
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(hwnd,null_mut(),rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER | SWP_NOACTIVATE);
+                state.invalidate();
+            }
+            WM_MOUSEMOVE => {
+                let hit = state.hit(lparam);
+                if state.model.hover != hit {
+                    state.model.hover = hit;
+                    state.invalidate();
+                }
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut track);
+            }
+            WM_MOUSELEAVE => { state.model.hover = None; state.invalidate(); }
+            WM_LBUTTONDOWN => {
+                state.model.down = state.hit(lparam);
+                state.model.focus = None;
+                SetFocus(hwnd);
+                SetCapture(hwnd);
+                state.invalidate();
+            }
+            WM_CAPTURECHANGED => { state.model.down = None; state.invalidate(); }
+            WM_LBUTTONUP => {
+                let down = state.model.down.take();
+                ReleaseCapture();
+                if let Some(action) = down.filter(|&a| state.hit(lparam) == Some(a)) { state.action(action); }
+                state.invalidate();
+            }
+            WM_LBUTTONDBLCLK => {
+                if let Some(Action::Select(index)) = state.hit(lparam) {
+                    state.model.selected = Some(index);
+                    state.action(Action::Details);
+                }
+            }
+            WM_MOUSEWHEEL if state.model.page == Page::Eco => {
+                let steps = ((wparam >> 16) as i16 as i32 / 120).signum();
+                state.model.offset = state.model.offset.saturating_add_signed(-steps as isize)
+                    .min(state.model.config.apps.len().saturating_sub(10));
+                state.invalidate();
+            }
+            WM_KEYDOWN => {
+                if wparam == VK_TAB as usize {
+                    let actions: Vec<_> = state.hits.iter().map(|hit| hit.1).collect();
+                    let last = actions.len().saturating_sub(1);
+                    let prev = state.model.focus.and_then(|a| actions.iter().position(|&item| item == a));
+                    let reverse = GetKeyState(VK_SHIFT as i32) < 0;
+                    let next = if reverse { prev.filter(|&i| i > 0).map_or(last, |i| i-1) }
+                        else { prev.filter(|&i| i < last).map_or(0, |i| i+1) };
+                    state.model.focus = actions.get(next).copied();
+                    state.invalidate();
+                } else if matches!(wparam as u16, VK_RETURN | VK_SPACE) {
+                    if let Some(action) = state.model.focus { state.action(action); }
+                } else {
+                    return None;
+                }
+            }
+            WM_TIMER if wparam == WATCH_TIMER && state.model.watching => { state.pass(None,true); }
+            WM_TIMER if wparam == FOREGROUND_TIMER => {
+                KillTimer(hwnd,FOREGROUND_TIMER);
+                if state.model.watching { state.pass(None,false); }
+            }
+            FOCUS_CHANGED if state.model.watching && state.model.config.enable_foreground_exemption => {
+                SetTimer(hwnd,FOREGROUND_TIMER,70,None);
+            }
+            GUARD_DONE => {
+                state.poll_guard_done();
+            }
+            TRAY => match lparam as u32 {
+                WM_LBUTTONDBLCLK => state.show(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => state.tray_menu(),
+                _ => {}
+            },
+            WM_CLOSE if !state.preview => {
+                if state.tray && state.model.config.minimize_to_tray_on_close {
+                    ShowWindow(hwnd, SW_HIDE);
+                    state.tray_update(Some("已最小化到系统托盘，双击图标可恢复窗口。"));
+                } else { state.exit(); }
+            }
+            WM_ENDSESSION if wparam != 0 => { state.finish(); }
+            _ => return None,
+        }
+    }
+    Some(0)
+}
+
+pub fn create(cell: &RefCell<Window>) -> io::Result<HWND> {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let class = wide(CLASS);
+        let cls = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(wndproc),
+            hInstance: module, hIcon: icon(), hIconSm: icon(),
+            hCursor: LoadCursorW(null_mut(),IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed()
+        };
+        if RegisterClassExW(&cls) == 0 { return Err(io::Error::last_os_error()); }
+        let dpi = GetDpiForSystem().max(96);
+        let mut bounds = RECT { left:0,top:0,right:scale(dpi,WIDTH),bottom:scale(dpi,HEIGHT) };
+        AdjustWindowRectExForDpi(&mut bounds,STYLE,0,EX_STYLE,dpi);
+        let (width,height) = (bounds.right-bounds.left,bounds.bottom-bounds.top);
+        let mut work = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA,0,(&mut work as *mut RECT).cast(),0);
+        let x = work.left + (work.right - work.left - width) / 2;
+        let y = work.top + (work.bottom - work.top - height) / 2;
+        let hwnd = CreateWindowExW(EX_STYLE,class.as_ptr(),wide("嘉豪工具箱").as_ptr(),
+            STYLE,x,y,width,height,null_mut(),null_mut(),module,(cell as *const RefCell<Window>).cast());
+        if hwnd.is_null() { return Err(io::Error::last_os_error()); }
+        let mut state = cell.borrow_mut();
+        state.hwnd = hwnd;
+        state.dpi = GetDpiForWindow(hwnd).max(96);
+        Ok(hwnd)
+    }
+}

@@ -2,6 +2,8 @@ bin/
 obj/
 .vs/
 publish/
+target/
+.cargo-cache/
 *.user
 *.suo
 config.json
