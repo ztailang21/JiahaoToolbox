@@ -10,7 +10,13 @@ const SEARCH: u16 = 201;
 const FIRST: u16 = 202;
 const SECOND: u16 = 203;
 const LIST: u16 = 204;
-const PICKER_COLUMNS: &[(&str, i32)] = &[("应用名称",166),("主程序",135),("进程数",60),("窗口标题",285)];
+const PICKER_COLUMNS: &[(&str, i32)] = &[
+    ("应用名称", 156),
+    ("主程序", 128),
+    ("进程数", 54),
+    ("内存", 68),
+    ("窗口 / 可信目录", 268),
+];
 const DETAIL_COLUMNS: &[(&str, i32)] = &[("进程",158),("PID",58),("匹配来源",134),("效率",51),("优先级",72),("工作集",68),("工具接管",65),("完整路径",520)];
 
 #[derive(Clone, Copy, Default)]
@@ -27,6 +33,7 @@ struct Dialog {
     done: bool,
     picker: bool,
     candidates: Vec<Candidate>,
+    already_added: Vec<bool>,
     rows: Vec<usize>,
     checked: Vec<bool>,
 }
@@ -68,34 +75,58 @@ impl Dialog {
     }
 
     fn filter(&mut self) {
-        let search = read_text(self.search).to_lowercase();
+        let search = read_text(self.search).trim().to_lowercase();
         self.rows = self.candidates.iter().enumerate().filter(|(_, c)| {
-            [&c.app.display_name,&c.app.primary_exe,&c.title,&c.path].iter().any(|str| str.to_lowercase().contains(&search))
-        }).map(|(i,_)| i).collect();
+            search.is_empty()
+                || [&c.app.display_name, &c.app.primary_exe, &c.title, &c.app.install_dir, &c.path]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&search))
+        }).map(|(i, _)| i).collect();
         unsafe {
-            SendMessageW(self.list,LVM_DELETEALLITEMS,0,0);
-            for (row,&index) in self.rows.iter().enumerate() {
+            SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
+            for (row, &index) in self.rows.iter().enumerate() {
                 let item = &self.candidates[index];
-                self.row(row,&[&item.app.display_name,&item.app.primary_exe,&item.processes.len().to_string(),&item.title]);
+                let name = if self.already_added.get(index).copied().unwrap_or(false) {
+                    format!("{} (已添加)", item.app.display_name)
+                } else {
+                    item.app.display_name.clone()
+                };
+                let mem = format!("{:.0} MB", item.total_mb);
+                let desc = if !item.title.is_empty() {
+                    item.title.as_str()
+                } else if !item.app.install_dir.is_empty() {
+                    item.app.install_dir.as_str()
+                } else {
+                    item.path.as_str()
+                };
+                self.row(row, &[&name, &item.app.primary_exe, &item.processes.len().to_string(), &mem, desc]);
                 if self.checked[index] {
-                    let state = LVITEMW { stateMask:LVIS_STATEIMAGEMASK,state:2 << 12,..zeroed() };
-                    SendMessageW(self.list,LVM_SETITEMSTATE,row,(&state as *const LVITEMW) as LPARAM);
+                    let state = LVITEMW { stateMask: LVIS_STATEIMAGEMASK, state: 2 << 12, ..zeroed() };
+                    SendMessageW(self.list, LVM_SETITEMSTATE, row, (&state as *const LVITEMW) as LPARAM);
                 }
             }
-            let text = if self.rows.is_empty() { "没有匹配的桌面应用。" }
-                else { "选中一行即可预览将受影响的进程和完整路径。" };
-            SetWindowTextW(self.preview,wide(text).as_ptr());
+            let text = if self.rows.is_empty() {
+                "没有匹配的运行中应用。".to_owned()
+            } else {
+                format!("共发现 {} 个正在运行的应用（含托盘/后台进程）。选中一行可预览受影响进程与完整路径。", self.rows.len())
+            };
+            SetWindowTextW(self.preview, wide(text).as_ptr());
         }
     }
 
     fn preview_row(&self, item: &Candidate) {
-        let mut summary = format!("主程序：{}\r\n安装目录：{}\r\n",item.path,item.app.install_dir);
+        let dir_desc = if item.app.install_dir.is_empty() {
+            "（单文件精确匹配模式，不扫描公共父目录）"
+        } else {
+            &item.app.install_dir
+        };
+        let mut summary = format!("主程序：{}\r\n可信目录：{dir_desc}\r\n", item.path);
         for item in &item.processes {
             let p = &item.process;
             use std::fmt::Write as _;
-            let _ = write!(summary,"{} (PID {}，{}) → {}\r\n",p.exe,p.pid,item.source,p.path);
+            let _ = write!(summary, "{} (PID {}，{}) → {}\r\n", p.exe, p.pid, item.source, p.path);
         }
-        unsafe { SetWindowTextW(self.preview,wide(summary).as_ptr()) };
+        unsafe { SetWindowTextW(self.preview, wide(summary).as_ptr()) };
     }
 
     fn setup(&mut self, width: i32, height: i32, data: Option<(&Model, usize)>) {
@@ -186,13 +217,13 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
     }
 }
 
-fn modal(owner: HWND, dpi: u32, items: Vec<Candidate>, data: Option<(&Model,usize)>) -> Dialog {
+fn modal(owner: HWND, dpi: u32, items: Vec<Candidate>, already_added: Vec<bool>, data: Option<(&Model,usize)>) -> Dialog {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
     let picker = data.is_none();
     let checked = vec![false;items.len()];
     let cell = RefCell::new(Dialog {
         window:null_mut(),list:null_mut(),search:null_mut(),preview:null_mut(),font:null_mut(),
-        dpi,result:Result::Close,done:false,picker,candidates:items,rows:Vec::new(),checked,
+        dpi,result:Result::Close,done:false,picker,candidates:items,already_added,rows:Vec::new(),checked,
     });
     unsafe {
         let module = GetModuleHandleW(null());
@@ -248,13 +279,24 @@ fn modal(owner: HWND, dpi: u32, items: Vec<Candidate>, data: Option<(&Model,usiz
     cell.into_inner()
 }
 
-pub fn pick(owner: HWND, dpi: u32, items: Vec<Candidate>) -> Vec<App> {
-    let result = modal(owner,dpi,items,None);
-    if matches!(result.result,Result::Apply) {
-        result.candidates.into_iter().zip(result.checked).filter_map(|(item,checked)| checked.then_some(item.app)).collect()
+fn is_existing_app(c: &Candidate, existing: &[App]) -> bool {
+    existing.iter().any(|a| {
+        if !c.app.install_dir.is_empty() && !a.install_dir.is_empty() {
+            eco::normalize(&c.app.install_dir).eq_ignore_ascii_case(&eco::normalize(&a.install_dir))
+        } else {
+            a.primary_exe.eq_ignore_ascii_case(&c.app.primary_exe)
+        }
+    })
+}
+
+pub fn pick(owner: HWND, dpi: u32, items: Vec<Candidate>, existing: &[App]) -> Vec<App> {
+    let added: Vec<bool> = items.iter().map(|c| is_existing_app(c, existing)).collect();
+    let result = modal(owner, dpi, items, added, None);
+    if matches!(result.result, Result::Apply) {
+        result.candidates.into_iter().zip(result.checked).filter_map(|(item, checked)| checked.then_some(item.app)).collect()
     } else { Vec::new() }
 }
 
 pub fn details(owner: HWND, dpi: u32, model: &Model, index: usize) -> Result {
-    modal(owner,dpi,Vec::new(),Some((model,index))).result
+    modal(owner, dpi, Vec::new(), Vec::new(), Some((model, index))).result
 }

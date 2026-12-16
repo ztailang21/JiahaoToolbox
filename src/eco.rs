@@ -3,7 +3,6 @@ use std::{
     env, io,
     mem::size_of,
     path::Path,
-    ptr::null_mut,
     time::{Duration, Instant},
 };
 
@@ -236,16 +235,32 @@ fn tree_matches(app: &App, root: &str, snapshot: &[Process], claimed: &HashSet<u
     let mut queue = VecDeque::new();
     for &p in &candidates {
         children.entry(p.parent).or_default().push(p);
-        if within(&p.path, root) {
-            let known = app.primary_exe.eq_ignore_ascii_case(&p.exe) || config::contains_exe(&app.known_exes, &p.exe);
-            found.insert(p.pid, if known { "主程序/同目录" } else { "同目录衍生" });
+        let known = app.primary_exe.eq_ignore_ascii_case(&p.exe) || config::contains_exe(&app.known_exes, &p.exe);
+        let source = if !root.is_empty() {
+            if within(&p.path, root) {
+                Some(if known { "主程序/同目录" } else { "同目录衍生" })
+            } else {
+                None
+            }
+        } else if known {
+            Some("主程序/精确名")
+        } else {
+            None
+        };
+        if let Some(src) = source {
+            found.insert(p.pid, src);
             queue.push_back(p);
         }
     }
     while let Some(parent) = queue.pop_front() {
         for &child in children.get(&parent.pid).into_iter().flatten() {
             if verified(parent, child) && !found.contains_key(&child.pid) {
-                found.insert(child.pid, "父子进程树(临时)");
+                let src = if !root.is_empty() && within(&child.path, root) {
+                    "同目录子进程"
+                } else {
+                    "父子进程树(临时)"
+                };
+                found.insert(child.pid, src);
                 queue.push_back(child);
             }
         }
@@ -520,22 +535,23 @@ pub struct Candidate {
     pub app: App,
     pub path: String,
     pub title: String,
+    pub total_mb: f64,
     pub processes: Vec<Match>,
 }
 
 pub fn app_for_path(path: &Path) -> io::Result<App> {
     let path = path.to_str().ok_or_else(|| io::Error::other("程序路径包含无效字符"))?;
     let exe = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let root = derive_root(path);
-    if protected(exe) || root.is_empty() || !exe.to_ascii_lowercase().ends_with(".exe") {
-        return Err(io::Error::other("请选择位于独立可信安装目录中的桌面应用程序"));
+    if protected(exe) || os_path(path) || !exe.to_ascii_lowercase().ends_with(".exe") {
+        return Err(io::Error::other("请选择非系统保护的桌面应用程序 (.exe)"));
     }
+    let root = derive_root(path);
     Ok(App::new(win::friendly_name(path, exe), exe.into(), root))
 }
 
 unsafe extern "system" fn window_title(hwnd: HWND, data: LPARAM) -> windows_sys::core::BOOL {
     unsafe {
-        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != null_mut() { return 1; }
+        if IsWindowVisible(hwnd) == 0 { return 1; }
         let length = GetWindowTextLengthW(hwnd);
         if length == 0 { return 1; }
         let mut title = vec![0; length as usize + 1];
@@ -543,37 +559,169 @@ unsafe extern "system" fn window_title(hwnd: HWND, data: LPARAM) -> windows_sys:
         if GetWindowTextW(hwnd, title.as_mut_ptr(), length + 1) > 0
             && GetWindowThreadProcessId(hwnd, &mut pid) != 0
         {
-            let titles = &mut *(data as *mut HashMap<u32, String>);
-            titles.entry(pid).or_insert_with(|| win::from_wide(&title).to_string_lossy().into_owned());
+            let text = win::from_wide(&title).to_string_lossy().trim().to_owned();
+            if !text.is_empty() {
+                let titles = &mut *(data as *mut HashMap<u32, String>);
+                titles.entry(pid)
+                    .and_modify(|existing| if text.len() > existing.len() { *existing = text.clone(); })
+                    .or_insert(text);
+            }
         }
     }
     1
+}
+
+fn is_common_shared(path: &str) -> bool {
+    env::var("CommonProgramFiles")
+        .is_ok_and(|root| within(path, &format!(r"{root}\microsoft shared")))
+}
+
+fn scan_running_from(snapshot: &[Process], titles: &HashMap<u32, String>) -> Vec<Candidate> {
+    let mut seeds: Vec<&Process> = snapshot
+        .iter()
+        .filter(|p| eligible(p) && !is_common_shared(&p.path))
+        .collect();
+    seeds.sort_by_key(|p| {
+        (
+            !titles.contains_key(&p.pid),
+            p.path.matches('\\').count(),
+            p.pid,
+        )
+    });
+
+    let mut children: HashMap<u32, Vec<&Process>> = HashMap::new();
+    for p in snapshot {
+        if eligible(p) {
+            children.entry(p.parent).or_default().push(p);
+        }
+    }
+
+    let mut claimed = HashSet::new();
+    let mut group_keys = HashSet::new();
+    let mut candidates = Vec::new();
+
+    for seed in seeds {
+        if claimed.contains(&seed.pid) {
+            continue;
+        }
+        let install_dir = derive_root(&seed.path);
+        let group_key = if !install_dir.is_empty() {
+            path_key(&install_dir)
+        } else {
+            path_key(&seed.path)
+        };
+        if !group_keys.insert(group_key) {
+            continue;
+        }
+
+        // Collect all processes belonging to this application (same install_dir, or exact same exe path when in shared dir like Desktop)
+        let mut found: HashMap<u32, &'static str> = HashMap::new();
+        let mut queue = VecDeque::new();
+        for p in snapshot {
+            if claimed.contains(&p.pid) || !eligible(p) {
+                continue;
+            }
+            let same_app = if !install_dir.is_empty() {
+                within(&p.path, &install_dir)
+            } else {
+                path_key(&p.path) == path_key(&seed.path)
+            };
+            if same_app {
+                found.insert(p.pid, if install_dir.is_empty() { "主程序(单文件)" } else { "同目录" });
+                queue.push_back(p);
+            }
+        }
+        while let Some(parent) = queue.pop_front() {
+            for &child in children.get(&parent.pid).into_iter().flatten() {
+                if !claimed.contains(&child.pid)
+                    && verified(parent, child)
+                    && !found.contains_key(&child.pid)
+                {
+                    let src = if !install_dir.is_empty() && within(&child.path, &install_dir) {
+                        "同目录子进程"
+                    } else {
+                        "父子进程树(临时)"
+                    };
+                    found.insert(child.pid, src);
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        let mut processes: Vec<Match> = snapshot
+            .iter()
+            .filter_map(|p| found.get(&p.pid).map(|&source| Match { process: p.clone(), source }))
+            .collect();
+        if processes.is_empty() {
+            continue;
+        }
+        for item in &processes {
+            claimed.insert(item.process.pid);
+        }
+
+        // Choose best primary process: prefer one with visible window, then largest working set
+        let mut best_primary = seed;
+        let mut best_title = titles.get(&seed.pid).cloned().unwrap_or_default();
+        let mut total_mb = 0.0;
+        let mut known_exes = Vec::new();
+        for item in &processes {
+            let p = &item.process;
+            total_mb += p.mb.unwrap_or(0.0);
+            let in_trusted = if install_dir.is_empty() {
+                path_key(&p.path) == path_key(&seed.path)
+            } else {
+                within(&p.path, &install_dir)
+            };
+            if in_trusted && !config::contains_exe(&known_exes, &p.exe) {
+                known_exes.push(p.exe.clone());
+            }
+            if best_title.is_empty() {
+                if let Some(t) = titles.get(&p.pid) {
+                    best_title = t.clone();
+                    best_primary = p;
+                } else if p.mb.unwrap_or(0.0) > best_primary.mb.unwrap_or(0.0) && in_trusted {
+                    best_primary = p;
+                }
+            }
+        }
+        if !config::contains_exe(&known_exes, &best_primary.exe) {
+            known_exes.insert(0, best_primary.exe.clone());
+        }
+
+        let primary_path = best_primary.path.clone();
+        let mut app = App::new(
+            win::friendly_name(&primary_path, &best_primary.exe),
+            best_primary.exe.clone(),
+            install_dir,
+        );
+        app.known_exes = known_exes;
+
+        processes.sort_by_key(|m| m.process.pid);
+        candidates.push(Candidate {
+            app,
+            path: primary_path,
+            title: best_title,
+            total_mb,
+            processes,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        let a_win = !a.title.is_empty();
+        let b_win = !b.title.is_empty();
+        b_win
+            .cmp(&a_win)
+            .then_with(|| b.total_mb.total_cmp(&a.total_mb))
+            .then_with(|| a.app.display_name.to_lowercase().cmp(&b.app.display_name.to_lowercase()))
+    });
+    candidates
 }
 
 pub fn scan_running() -> io::Result<Vec<Candidate>> {
     let snapshot = snapshot()?;
     let mut titles: HashMap<u32, String> = HashMap::new();
     unsafe { EnumWindows(Some(window_title), (&mut titles as *mut HashMap<u32, String>) as LPARAM) };
-    let mut seeds: Vec<_> = snapshot.iter().filter(|p| eligible(p) && titles.contains_key(&p.pid)).collect();
-    seeds.sort_by_key(|p| (p.path.matches('\\').count(), p.pid));
-    let mut claimed = HashSet::new();
-    let mut roots = HashSet::new();
-    let mut candidates = Vec::new();
-    for p in seeds {
-        if claimed.contains(&p.pid) { continue; }
-        let Ok(mut app) = app_for_path(Path::new(&p.path)) else { continue; };
-        if !roots.insert(path_key(&app.install_dir)) { continue; }
-        let processes = tree_matches(&app, &app.install_dir, &snapshot, &claimed);
-        for item in &processes {
-            claimed.insert(item.process.pid);
-            if within(&item.process.path, &app.install_dir) && !config::contains_exe(&app.known_exes, &item.process.exe) {
-                app.known_exes.push(item.process.exe.clone());
-            }
-        }
-        candidates.push(Candidate { app, path: p.path.clone(), title: titles[&p.pid].clone(), processes });
-    }
-    candidates.sort_by_key(|item| item.app.display_name.to_lowercase());
-    Ok(candidates)
+    Ok(scan_running_from(&snapshot, &titles))
 }
 
 #[cfg(test)]
@@ -615,5 +763,48 @@ mod tests {
         assert!(!config::contains_exe(&config.apps[0].known_exes, "helper.exe"));
         assert_eq!(foreground(&snapshot, &matches, 12), Some(0));
         assert_eq!(foreground(&snapshot, &matches, 13), None);
+    }
+
+    #[test]
+    fn scan_running_includes_tray_background_and_desktop_single_exe_apps() {
+        let desktop = env::var("USERPROFILE").map(|p| format!(r"{p}\Desktop")).unwrap_or_else(|_| r"C:\Users\Demo\Desktop".into());
+        let make = |pid, parent, creation, exe: &str, path: &str, mb: f64| Process {
+            pid, parent, creation, exe: exe.into(), path: path.into(), mb: Some(mb), ..Process::default()
+        };
+        let snapshot = [
+            make(100, 1, 10, "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe", 500.0),
+            make(101, 100, 11, "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe", 200.0),
+            make(200, 1, 20, "clash-verge.exe", r"C:\Program Files\Clash Verge\clash-verge.exe", 120.0),
+            make(300, 1, 30, "Everything.exe", r"C:\Program Files\Everything\Everything.exe", 60.0),
+            make(400, 1, 40, "GHelper.exe", &format!(r"{desktop}\GHelper.exe"), 40.0),
+            make(500, 1, 50, "explorer.exe", r"C:\Windows\explorer.exe", 80.0),
+        ];
+        let mut titles = HashMap::new();
+        titles.insert(100, "Google Chrome".to_owned());
+
+        let cands = scan_running_from(&snapshot, &titles);
+        let exes: Vec<_> = cands.iter().map(|c| c.app.primary_exe.as_str()).collect();
+        // Visible-window app first, then tray/background apps by memory descending
+        assert_eq!(exes, ["chrome.exe", "clash-verge.exe", "Everything.exe", "GHelper.exe"]);
+        assert_eq!(cands[0].processes.len(), 2);
+        // Desktop single-file exe must have empty install_dir so it never grabs sibling desktop apps
+        assert!(cands[3].app.install_dir.is_empty());
+
+        // Verify matching works even when install_dir is empty (single-file desktop exe)
+        let mut cfg = Config { apps: vec![cands[3].app.clone()], ..Config::default() };
+        let matched = match_apps(&mut cfg, &snapshot, &mut Vec::new());
+        assert_eq!(matched[0].len(), 1);
+        assert_eq!(matched[0][0].process.pid, 400);
+    }
+
+    #[test]
+    fn live_scan_running_returns_candidates() {
+        let list = scan_running().expect("live scan_running should succeed");
+        eprintln!("LIVE_CANDIDATES_COUNT={}", list.len());
+        for c in &list {
+            eprintln!("  - {} | {} | procs={} | {:.0}MB | title='{}' | dir='{}'",
+                c.app.display_name, c.app.primary_exe, c.processes.len(), c.total_mb, c.title, c.app.install_dir);
+        }
+        assert!(!list.is_empty());
     }
 }

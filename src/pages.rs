@@ -350,7 +350,7 @@ impl View<'_> {
             if admin { Tone::Green } else { Tone::Gray },
             (!admin).then_some(Action::Elevate),
         );
-        self.c.text(Rect(798, 14, 45, 24), "v2.0.0", Font::Mono, MUTED, DT_RIGHT);
+        self.c.text(Rect(798, 14, 45, 24), "v2.0.1", Font::Mono, MUTED, DT_RIGHT);
         for (page, label, y) in [
             (Page::Overview, "总览", 68),
             (Page::Eco, "效率管理", 112),
@@ -707,7 +707,7 @@ impl View<'_> {
             if m.admin { ButtonStyle::SoftSuccess } else { ButtonStyle::PrimaryBlue },
             !m.admin,
         );
-        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.0.0 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
+        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.0.1 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
     }
 }
 

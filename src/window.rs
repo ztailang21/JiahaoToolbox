@@ -407,7 +407,7 @@ impl Window {
             }
             Action::PickRunning => match eco::scan_running() {
                 Ok(candidates) => {
-                    let items = dialog::pick(self.hwnd, self.dpi, candidates);
+                    let items = dialog::pick(self.hwnd, self.dpi, candidates, &self.model.config.apps);
                     if !items.is_empty() {
                         for app in items { self.add(app); }
                         self.changed_apps();
