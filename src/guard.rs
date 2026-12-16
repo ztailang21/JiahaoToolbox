@@ -25,7 +25,7 @@ use crate::{
         run_process_as_trusted_installer, service_key_exists, service_key_path,
         set_service_start_type, unlock_service_key,
     },
-    win::{Handle, RegKey, from_wide, wide},
+    win::{self, Handle, RegKey, from_wide, wide},
 };
 
 const DEFENDER_POLICY_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows Defender";
@@ -36,10 +36,22 @@ const IFEO_BASE_PATH: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Imag
 const IFEO_MP_CMD_RUN: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\MpCmdRun.exe";
 const AU_POLICY_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
 const UX_SETTINGS_PATH: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+const UPDATE_POLICY_SETTINGS_PATH: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
 const CI_POLICY_PATH: &str = r"SYSTEM\CurrentControlSet\Control\CI\Policy";
 const SAC_VALUE_NAME: &str = "VerifiedAndReputablePolicyState";
 const BENIGN_STUB: &str = r"C:\Windows\System32\systray.exe";
 const STANDARD_WUAUSERV_IMAGE_PATH: &str = r"%systemroot%\system32\svchost.exe -k netsvcs -p";
+const PAUSE_EXPIRY_ISO: &str = "2099-12-31T23:59:59Z";
+const PAUSE_MAX_DAYS: u32 = 36500;
+
+const PAUSE_STRING_VALUES: &[&str] = &[
+    "PauseUpdatesStartTime",
+    "PauseUpdatesExpiryTime",
+    "PauseFeatureUpdatesStartTime",
+    "PauseFeatureUpdatesEndTime",
+    "PauseQualityUpdatesStartTime",
+    "PauseQualityUpdatesEndTime",
+];
 
 const DEFENDER_SERVICES: &[(&str, u32, u32)] = &[
     ("WinDefend", 2, 4),
@@ -51,18 +63,21 @@ const DEFENDER_SERVICES: &[(&str, u32, u32)] = &[
 struct UpdateServiceRule {
     name: &'static str,
     enable_start: u32,
-    disable_start: u32,
-    lock_when_disabled: bool,
-    is_store_service: bool,
+    safe_pause_start: u32,
+    hard_disable_start: u32,
+    lock_in_safe_pause: bool,
+    lock_in_hard_disable: bool,
+    required_for_store: bool,
 }
 
 const UPDATE_SERVICES: &[UpdateServiceRule] = &[
-    UpdateServiceRule { name: "wuauserv", enable_start: 2, disable_start: 4, lock_when_disabled: true, is_store_service: false },
-    UpdateServiceRule { name: "dosvc", enable_start: 2, disable_start: 4, lock_when_disabled: true, is_store_service: false },
-    UpdateServiceRule { name: "WaaSMedicSvc", enable_start: 3, disable_start: 4, lock_when_disabled: true, is_store_service: false },
-    UpdateServiceRule { name: "UsoSvc", enable_start: 2, disable_start: 4, lock_when_disabled: true, is_store_service: false },
-    UpdateServiceRule { name: "BITS", enable_start: 3, disable_start: 3, lock_when_disabled: false, is_store_service: false },
-    UpdateServiceRule { name: "InstallService", enable_start: 3, disable_start: 4, lock_when_disabled: true, is_store_service: true },
+    // wuauserv / dosvc / BITS / InstallService are required for Microsoft Store downloads & updates.
+    UpdateServiceRule { name: "wuauserv", enable_start: 3, safe_pause_start: 3, hard_disable_start: 4, lock_in_safe_pause: false, lock_in_hard_disable: true, required_for_store: true },
+    UpdateServiceRule { name: "dosvc", enable_start: 3, safe_pause_start: 3, hard_disable_start: 4, lock_in_safe_pause: false, lock_in_hard_disable: true, required_for_store: true },
+    UpdateServiceRule { name: "WaaSMedicSvc", enable_start: 3, safe_pause_start: 4, hard_disable_start: 4, lock_in_safe_pause: true, lock_in_hard_disable: true, required_for_store: false },
+    UpdateServiceRule { name: "UsoSvc", enable_start: 2, safe_pause_start: 4, hard_disable_start: 4, lock_in_safe_pause: true, lock_in_hard_disable: true, required_for_store: false },
+    UpdateServiceRule { name: "BITS", enable_start: 3, safe_pause_start: 3, hard_disable_start: 3, lock_in_safe_pause: false, lock_in_hard_disable: false, required_for_store: true },
+    UpdateServiceRule { name: "InstallService", enable_start: 3, safe_pause_start: 3, hard_disable_start: 4, lock_in_safe_pause: false, lock_in_hard_disable: true, required_for_store: true },
 ];
 
 const CLOSE_UPDATE_PROCESSES: &[&str] = &[
@@ -73,6 +88,7 @@ const CLOSE_UPDATE_PROCESSES: &[&str] = &[
     "MoUsoCoreWorker.exe",
 ];
 
+// Excludes InstallAgent.exe so Store / optional feature installations are never blocked.
 const BLOCK_UPDATE_PROCESSES: &[&str] = &[
     "WaaSMedic.exe",
     "WaasMedicAgent.exe",
@@ -83,10 +99,13 @@ const BLOCK_UPDATE_PROCESSES: &[&str] = &[
     "remsh.exe",
     "EOSnotify.exe",
     "SihClient.exe",
-    "InstallAgent.exe",
     "MusNotification.exe",
     "MusNotificationUx.exe",
     "MoNotificationUx.exe",
+];
+
+const LEGACY_CLEANUP_IFEO_PROCESSES: &[&str] = &[
+    "InstallAgent.exe",
 ];
 
 const TASK_PREFIXES: &[&str] = &[
@@ -308,6 +327,30 @@ fn start_type_name(start: Option<u32>) -> &'static str {
     }
 }
 
+fn parse_pause_expiry_year(iso: &str) -> Option<u16> {
+    let year_str = iso.trim().get(0..4)?;
+    year_str.parse::<u16>().ok()
+}
+
+fn read_pause_expiry_year() -> Option<u16> {
+    let key = RegKey::open(HKEY_LOCAL_MACHINE, UX_SETTINGS_PATH, KEY_QUERY_VALUE).ok()?;
+    for name in ["PauseUpdatesExpiryTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdatesEndTime"] {
+        if let Ok(val) = key.read_raw_string(name) {
+            if let Some(year) = parse_pause_expiry_year(&val) {
+                return Some(year);
+            }
+        }
+    }
+    None
+}
+
+fn is_au_policy_disabled() -> bool {
+    RegKey::open(HKEY_LOCAL_MACHINE, AU_POLICY_PATH, KEY_QUERY_VALUE)
+        .and_then(|k| k.read_dword("NoAutoUpdate"))
+        .ok()
+        == Some(1)
+}
+
 impl Guard {
     pub fn read() -> Self {
         let tamper_state = get_tamper_state();
@@ -339,16 +382,30 @@ impl Guard {
             }
         };
 
-        // 2. Windows Update status
+        // 2. Windows Update & Store dependency status
+        let wu_start = get_service_start_type("wuauserv");
+        let dosvc_start = get_service_start_type("dosvc");
         let store_start = get_service_start_type("InstallService");
-        let store_disabled = store_start == Some(4);
-        let store = if store_disabled { "已禁用" } else { "正常" };
+        // Store downloads/updates require wuauserv, dosvc and InstallService not disabled.
+        let store_disabled = store_start == Some(4) || wu_start == Some(4) || dosvc_start == Some(4);
+        let store = if store_start == Some(4) {
+            "已禁用"
+        } else if wu_start == Some(4) || dosvc_start == Some(4) {
+            "受影响（更新服务已禁）"
+        } else {
+            "正常可用"
+        };
+
+        let now_year = win::utc_year();
+        let pause_year = read_pause_expiry_year().filter(|&y| y > now_year);
+        let au_disabled = is_au_policy_disabled();
+        let uso_disabled = get_service_start_type("UsoSvc") == Some(4);
+        let waas_disabled = get_service_start_type("WaaSMedicSvc") == Some(4);
 
         let update = if !service_key_exists("wuauserv") {
             Status::new("服务缺失", "未找到 Windows Update 服务（可点修复）", Tone::Gray)
         } else {
             let read_restricted = is_service_key_read_restricted("wuauserv");
-            let wu_start = get_service_start_type("wuauserv");
             let is_protected = read_restricted
                 || is_service_key_protected("wuauserv")
                 || is_service_key_protected("WaaSMedicSvc");
@@ -356,12 +413,24 @@ impl Guard {
 
             if wu_start == Some(4) {
                 if is_protected {
-                    Status::new("已禁用(锁定)", "Windows 更新已禁用且已保护", Tone::Red)
+                    Status::new("已禁用(锁定)", "Windows 更新已彻底禁用且已锁定（影响微软商店）", Tone::Red)
                 } else {
-                    Status::new("已禁用", "Windows 更新已禁用（未锁定保护）", Tone::Amber)
+                    Status::new("已禁用", "Windows 更新已彻底禁用（未锁定 · 影响微软商店）", Tone::Amber)
                 }
             } else if read_restricted {
                 Status::new("权限受限", "更新服务注册表权限受限（建议点修复或重新禁用）", Tone::Amber)
+            } else if let Some(py) = pause_year {
+                Status::new(
+                    "已暂停(保商店)",
+                    format!("系统更新已暂停至 {py} 年（微软商店正常可用）"),
+                    Tone::Amber,
+                )
+            } else if au_disabled && uso_disabled && waas_disabled {
+                Status::new(
+                    "已拦截自更",
+                    "自动更新策略与后台触发已禁用（建议重新点禁用以写入远期暂停）",
+                    Tone::Amber,
+                )
             } else if running == Some(true) {
                 Status::new("已开启", "Windows 更新已启用且正在运行", Tone::Green)
             } else {
@@ -695,43 +764,132 @@ fn verify_and_fix_wuauserv_image_path(log: &mut Vec<String>) {
     }
 }
 
+fn set_pause_updates_until_2099(enable_pause: bool, log: &mut Vec<String>) -> bool {
+    let mut ok = false;
+    match RegKey::create(HKEY_LOCAL_MACHINE, UX_SETTINGS_PATH, KEY_SET_VALUE) {
+        Ok(k) => {
+            if enable_pause {
+                let now_iso = win::utc_iso8601();
+                let mut all_ok = k.set_dword("FlightSettingsMaxPauseDays", PAUSE_MAX_DAYS).is_ok();
+                for (name, val) in [
+                    ("PauseUpdatesStartTime", now_iso.as_str()),
+                    ("PauseUpdatesExpiryTime", PAUSE_EXPIRY_ISO),
+                    ("PauseFeatureUpdatesStartTime", now_iso.as_str()),
+                    ("PauseFeatureUpdatesEndTime", PAUSE_EXPIRY_ISO),
+                    ("PauseQualityUpdatesStartTime", now_iso.as_str()),
+                    ("PauseQualityUpdatesEndTime", PAUSE_EXPIRY_ISO),
+                ] {
+                    if k.set_string(name, OsStr::new(val)).is_err() {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    ok = true;
+                    log.push("[成功] 已通过 Windows 官方暂停机制将系统功能与质量更新暂停至 2099-12-31".into());
+                } else {
+                    log.push("[警告] 写入部分系统更新暂停时间键值失败".into());
+                }
+            } else {
+                let _ = k.delete_value("FlightSettingsMaxPauseDays");
+                for name in PAUSE_STRING_VALUES {
+                    let _ = k.delete_value(name);
+                }
+                ok = true;
+                log.push("[成功] 已清理 Windows 系统更新远期暂停配置".into());
+            }
+        }
+        Err(err) => {
+            log.push(format!("[警告] 操作更新暂停注册表项失败: {err}"));
+        }
+    }
+
+    if !enable_pause {
+        if let Ok(k) = RegKey::open(HKEY_LOCAL_MACHINE, UPDATE_POLICY_SETTINGS_PATH, KEY_SET_VALUE) {
+            let _ = k.set_dword("PausedFeatureStatus", 0);
+            let _ = k.set_dword("PausedQualityStatus", 0);
+        }
+    }
+    ok
+}
+
+fn clean_ifeo_list(exes: &[&str]) -> usize {
+    let mut cleaned = 0usize;
+    for exe in exes {
+        let key_path = format!("{IFEO_BASE_PATH}{exe}");
+        let mut delete_empty = false;
+        if let Ok(k) = RegKey::open(HKEY_LOCAL_MACHINE, &key_path, KEY_SET_VALUE | KEY_QUERY_VALUE) {
+            if k.read_raw_string("Debugger").is_ok() && k.delete_value("Debugger").is_ok() {
+                cleaned += 1;
+            }
+            delete_empty = k.is_empty();
+        }
+        if delete_empty {
+            let _ = RegKey::delete_subkey(HKEY_LOCAL_MACHINE, &key_path);
+        }
+    }
+    cleaned
+}
+
 pub fn disable_updates(opts: UpdateOptions) -> OpResult {
     let mut res = OpResult::new();
+    let hard_disable = opts.disable_store_install_service;
     close_update_processes(&mut res.logs);
 
+    // Always remove legacy InstallAgent.exe IFEO so Microsoft Store / optional installs are never harmed.
+    let legacy_cleaned = clean_ifeo_list(LEGACY_CLEANUP_IFEO_PROCESSES);
+    if legacy_cleaned > 0 {
+        res.logs.push("[成功] 已清理历史遗留的 InstallAgent.exe 拦截项，避免影响微软商店".into());
+    }
+
+    // 1. Official Windows Update pause to 2099 (keeps Microsoft Store fully functional in safe-pause mode)
+    let pause_ok = set_pause_updates_until_2099(true, &mut res.logs);
+
+    // 2. Configure update services according to mode
     let mut modified = 0usize;
     for rule in UPDATE_SERVICES {
-        if rule.is_store_service && !opts.disable_store_install_service {
-            res.logs.push("[保留] 未勾选禁用微软商店，保持 InstallService 不变（商店可正常下载更新）".into());
-            continue;
-        }
         if !service_key_exists(rule.name) {
             res.logs.push(format!("[跳过] 未找到服务 {}", rule.name));
             continue;
         }
 
+        let target_start = if hard_disable { rule.hard_disable_start } else { rule.safe_pause_start };
+        let should_lock = opts.protect_services
+            && target_start == 4
+            && if hard_disable { rule.lock_in_hard_disable } else { rule.lock_in_safe_pause };
+
         let _ = unlock_service_key(rule.name, &mut res.logs);
-        if rule.disable_start == 4 {
+        if target_start == 4 {
             let _ = try_stop_service(rule.name, 5, &mut res.logs);
         }
-        if set_service_start_type(rule.name, rule.disable_start, true, &mut res.logs) {
+
+        if set_service_start_type(rule.name, target_start, true, &mut res.logs) {
             modified += 1;
-            res.logs.push(format!(
-                "[成功] 服务 {} 已设为 {} (Start={})",
-                rule.name,
-                start_type_name(Some(rule.disable_start)),
-                rule.disable_start
-            ));
-        }
-        if opts.protect_services && rule.lock_when_disabled && rule.disable_start == 4 {
-            if lock_service_key(rule.name, &mut res.logs) {
-                res.logs.push(format!("[成功] 已锁定服务 {} 注册表权限，防止系统自动恢复", rule.name));
+            if !hard_disable && rule.required_for_store {
+                res.logs.push(format!(
+                    "[保留] 服务 {} 保持 {} (Start={}) 以确保微软商店可正常下载与更新应用",
+                    rule.name,
+                    start_type_name(Some(target_start)),
+                    target_start
+                ));
+            } else {
+                res.logs.push(format!(
+                    "[成功] 服务 {} 已设为 {} (Start={})",
+                    rule.name,
+                    start_type_name(Some(target_start)),
+                    target_start
+                ));
             }
+        }
+
+        if should_lock && lock_service_key(rule.name, &mut res.logs) {
+            res.logs.push(format!("[成功] 已锁定服务 {} 注册表权限，防止系统自动恢复", rule.name));
         }
     }
 
+    // 3. Disable scheduled update triggers
     set_update_scheduled_tasks(false, &mut res.logs);
 
+    // 4. IFEO block popup/remediation/upgrade helpers (never InstallAgent.exe)
     let mut blocked = 0usize;
     for exe in BLOCK_UPDATE_PROCESSES {
         let key_path = format!("{IFEO_BASE_PATH}{exe}");
@@ -742,26 +900,28 @@ pub fn disable_updates(opts: UpdateOptions) -> OpResult {
             Err(err) => res.logs.push(format!("[警告] 设置进程拦截 {exe} 失败: {err}")),
         }
     }
-    res.logs.push(format!("[成功] 已设置 {blocked} 个更新相关进程拦截 (IFEO)"));
+    res.logs.push(format!("[成功] 已设置 {blocked} 个系统更新触发/弹窗进程拦截 (IFEO)"));
 
+    // 5. Group Policy: disable auto-download/auto-restart (AUOptions=2 avoids breaking Store)
     match RegKey::create(HKEY_LOCAL_MACHINE, AU_POLICY_PATH, KEY_SET_VALUE) {
         Ok(k) => {
             let _ = k.set_dword("NoAutoUpdate", 1);
-            let _ = k.set_dword("AUOptions", 1);
-            res.logs.push("[成功] 已写入自动更新禁用策略 (NoAutoUpdate=1)".into());
+            let _ = k.set_dword("AUOptions", if hard_disable { 1 } else { 2 });
+            res.logs.push("[成功] 已写入禁止自动下载与重启策略 (NoAutoUpdate=1)".into());
         }
         Err(err) => res.logs.push(format!("[警告] 写入更新组策略失败: {err}")),
     }
 
+    // 6. Optional tray update icon hiding
     if opts.hide_tray_icon {
         set_tray_icon_visibility(false, &mut res.logs);
     }
 
-    res.success = modified > 0;
-    res.message = if opts.disable_store_install_service {
-        "Windows 自动更新（含微软商店安装服务）已禁用。".into()
+    res.success = modified > 0 || pause_ok;
+    res.message = if hard_disable {
+        "Windows 自动更新底层服务已彻底禁用并锁定（将影响微软商店更新应用，需用商店时请先点启用更新）。".into()
     } else {
-        "Windows 自动更新已禁用（微软商店安装服务已保留）。".into()
+        "Windows 系统更新已暂停至 2099 年并关闭后台触发（wuauserv/dosvc/InstallService 已保留手动，微软商店可正常下载与更新应用）。".into()
     };
     res
 }
@@ -770,6 +930,10 @@ fn restore_updates_core(is_repair: bool) -> OpResult {
     let mut res = OpResult::new();
     let mut restored = 0usize;
 
+    // 1. Clear 2099 pause keys
+    let _ = set_pause_updates_until_2099(false, &mut res.logs);
+
+    // 2. Unlock and restore all update & store services
     for rule in UPDATE_SERVICES {
         if !service_key_exists(rule.name) {
             res.logs.push(format!("[跳过] 未找到服务 {}", rule.name));
@@ -786,20 +950,7 @@ fn restore_updates_core(is_repair: bool) -> OpResult {
         verify_and_fix_wuauserv_image_path(&mut res.logs);
     }
 
-    let mut cleaned = 0usize;
-    for exe in BLOCK_UPDATE_PROCESSES {
-        let key_path = format!("{IFEO_BASE_PATH}{exe}");
-        let mut delete_empty = false;
-        if let Ok(k) = RegKey::open(HKEY_LOCAL_MACHINE, &key_path, KEY_SET_VALUE | KEY_QUERY_VALUE) {
-            if k.read_raw_string("Debugger").is_ok() && k.delete_value("Debugger").is_ok() {
-                cleaned += 1;
-            }
-            delete_empty = k.is_empty();
-        }
-        if delete_empty {
-            let _ = RegKey::delete_subkey(HKEY_LOCAL_MACHINE, &key_path);
-        }
-    }
+    let cleaned = clean_ifeo_list(BLOCK_UPDATE_PROCESSES) + clean_ifeo_list(LEGACY_CLEANUP_IFEO_PROCESSES);
     res.logs.push(format!("[成功] 已清理 {cleaned} 个更新进程拦截项"));
 
     if let Ok(k) = RegKey::open(HKEY_LOCAL_MACHINE, AU_POLICY_PATH, KEY_SET_VALUE) {
@@ -925,12 +1076,20 @@ mod tests {
     }
 
     #[test]
-    fn store_service_rule_is_explicitly_marked_optional() {
-        let store_rules: Vec<_> = UPDATE_SERVICES.iter().filter(|r| r.is_store_service).collect();
-        assert_eq!(store_rules.len(), 1);
-        assert_eq!(store_rules[0].name, "InstallService");
-        assert_eq!(store_rules[0].enable_start, 3);
-        assert_eq!(store_rules[0].disable_start, 4);
+    fn store_required_services_stay_manual_in_safe_pause_mode() {
+        for name in ["wuauserv", "dosvc", "BITS", "InstallService"] {
+            let rule = UPDATE_SERVICES.iter().find(|r| r.name == name).expect("service rule exists");
+            assert!(rule.required_for_store);
+            assert_eq!(rule.safe_pause_start, 3, "{name} must stay manual in safe pause mode");
+            assert!(!rule.lock_in_safe_pause, "{name} must not be ACL locked in safe pause mode");
+        }
+        for name in ["WaaSMedicSvc", "UsoSvc"] {
+            let rule = UPDATE_SERVICES.iter().find(|r| r.name == name).expect("service rule exists");
+            assert_eq!(rule.safe_pause_start, 4);
+            assert!(rule.lock_in_safe_pause);
+        }
+        assert!(!BLOCK_UPDATE_PROCESSES.iter().any(|p| p.eq_ignore_ascii_case("InstallAgent.exe")));
+        assert_eq!(parse_pause_expiry_year("2099-12-31T23:59:59Z"), Some(2099));
         assert_eq!(service_key_path("wuauserv"), r"SYSTEM\CurrentControlSet\Services\wuauserv");
     }
 }

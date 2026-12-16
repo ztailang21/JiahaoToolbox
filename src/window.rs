@@ -518,17 +518,28 @@ impl Window {
                 }
             }
             Action::DisableUpdates => {
-                if self.ensure_admin_for_guard("禁用 Windows 更新") {
+                let action_title = if self.model.config.disable_store_install_service {
+                    "彻底禁用 Windows 更新服务"
+                } else {
+                    "暂停 Windows 系统更新（保留微软商店）"
+                };
+                if self.ensure_admin_for_guard(action_title) {
                     let opts = guard::UpdateOptions {
                         protect_services: self.model.config.protect_services,
                         disable_store_install_service: self.model.config.disable_store_install_service,
                         hide_tray_icon: self.model.config.hide_tray_icon,
                     };
-                    let msg = format!(
-                        "[执行] 开始禁用 Windows 自动更新（锁定={}，禁用微软商店={}）...",
-                        if opts.protect_services { "开" } else { "关" },
-                        if opts.disable_store_install_service { "是" } else { "否" }
-                    );
+                    let msg = if opts.disable_store_install_service {
+                        format!(
+                            "[执行] 开始彻底禁用 Windows 更新底层服务（含 wuauserv/dosvc/InstallService，锁定={}）...",
+                            if opts.protect_services { "开" } else { "关" }
+                        )
+                    } else {
+                        format!(
+                            "[执行] 开始暂停 Windows 系统更新至 2099 年（保留 wuauserv/dosvc/InstallService 以支持微软商店，锁定触发服务={}）...",
+                            if opts.protect_services { "开" } else { "关" }
+                        )
+                    };
                     self.spawn_guard_job(GuardJobKind::DisableUpdates, Some(&msg), move || {
                         Some(guard::disable_updates(opts))
                     });

@@ -350,7 +350,7 @@ impl View<'_> {
             if admin { Tone::Green } else { Tone::Gray },
             (!admin).then_some(Action::Elevate),
         );
-        self.c.text(Rect(798, 14, 45, 24), "v2.0.1", Font::Mono, MUTED, DT_RIGHT);
+        self.c.text(Rect(798, 14, 45, 24), "v2.0.2", Font::Mono, MUTED, DT_RIGHT);
         for (page, label, y) in [
             (Page::Overview, "总览", 68),
             (Page::Eco, "效率管理", 112),
@@ -407,10 +407,9 @@ impl View<'_> {
         self.card(Rect(212, 540, 622, 52));
         let active = m.eco.matches.iter().flatten().filter(|item| item.process.eco == Some(true)).count();
         let count: usize = m.eco.matches.iter().map(Vec::len).sum();
-        let store_text = if m.guard.store_disabled { "已禁用" } else { "正常可用" };
         self.text(
             Rect(230, 550, 477, 32),
-            &format!("后台效率进程：{active} / {count} 个生效  ·  微软商店安装服务：{store_text}"),
+            &format!("后台效率进程：{active} / {count} 个生效  ·  微软商店：{}", m.guard.store),
             Font::Small,
             SECONDARY,
         );
@@ -592,13 +591,14 @@ impl View<'_> {
 
         // Card 2: Windows Update
         self.card(Rect(212, y, 622, 162));
-        self.text(Rect(228, y + 6, 370, 20), "Windows 自动更新（Windows Update）", Font::Bold, PRIMARY);
+        self.text(Rect(228, y + 6, 344, 20), "Windows 自动更新（Windows Update）", Font::Bold, PRIMARY);
         let store_color = if m.guard.store_disabled { RED_TEXT } else { GREEN_TEXT };
-        self.c.text(Rect(606, y + 6, 212, 20), &format!("微软商店服务：{}", m.guard.store), Font::Small, store_color, DT_RIGHT);
+        self.c.text(Rect(574, y + 6, 244, 20), &format!("微软商店：{}", m.guard.store), Font::Small, store_color, DT_RIGHT);
         self.pill(Rect(228, y + 28, 590, 24), &m.guard.update.summary, m.guard.update.tone, None);
-        self.button(Rect(228, y + 58, 108, 26), "禁用更新", Action::DisableUpdates, ButtonStyle::SoftDanger, idle);
-        self.button(Rect(344, y + 58, 108, 26), "启用更新", Action::EnableUpdates, ButtonStyle::SoftSuccess, idle);
-        self.button(Rect(460, y + 58, 114, 26), "修复更新服务", Action::RepairUpdates, ButtonStyle::SoftBlue, idle);
+        let disable_label = if m.config.disable_store_install_service { "彻底禁用更新" } else { "暂停系统更新" };
+        self.button(Rect(228, y + 58, 118, 26), disable_label, Action::DisableUpdates, ButtonStyle::SoftDanger, idle);
+        self.button(Rect(354, y + 58, 108, 26), "启用更新", Action::EnableUpdates, ButtonStyle::SoftSuccess, idle);
+        self.button(Rect(470, y + 58, 114, 26), "修复更新服务", Action::RepairUpdates, ButtonStyle::SoftBlue, idle);
 
         self.check_colored(
             Rect(228, y + 88, 316, 20),
@@ -618,7 +618,7 @@ impl View<'_> {
         );
         self.check_colored(
             Rect(228, y + 109, 590, 20),
-            "同时禁用微软商店安装服务（InstallService，默认不勾选以保留商店下载更新）",
+            "彻底禁用底层服务（同时禁 wuauserv/dosvc/InstallService，会影响微软商店）",
             m.config.disable_store_install_service,
             Action::ToggleDisableStore,
             if m.config.disable_store_install_service { AMBER_TEXT } else { SECONDARY },
@@ -707,7 +707,7 @@ impl View<'_> {
             if m.admin { ButtonStyle::SoftSuccess } else { ButtonStyle::PrimaryBlue },
             !m.admin,
         );
-        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.0.1 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
+        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.0.2 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
     }
 }
 

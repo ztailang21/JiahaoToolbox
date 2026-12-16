@@ -12,7 +12,7 @@ use windows_sys::{
         Foundation::*,
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         Storage::FileSystem::*,
-        System::{Com::*, Registry::*, SystemInformation::GetLocalTime, Threading::*},
+        System::{Com::*, Registry::*, SystemInformation::{GetLocalTime, GetSystemTime}, Threading::*},
         UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::*},
     },
     core::GUID,
@@ -43,6 +43,21 @@ pub fn timestamp() -> String {
     unsafe { GetLocalTime(&mut time) };
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", time.wYear, time.wMonth, time.wDay,
         time.wHour, time.wMinute, time.wSecond)
+}
+
+pub fn utc_iso8601() -> String {
+    let mut time = SYSTEMTIME::default();
+    unsafe { GetSystemTime(&mut time) };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+pub fn utc_year() -> u16 {
+    let mut time = SYSTEMTIME::default();
+    unsafe { GetSystemTime(&mut time) };
+    time.wYear
 }
 
 pub fn elevated() -> bool {
