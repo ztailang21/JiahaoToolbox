@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     UI::{Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent}, HiDpi::*,
         Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-use crate::{Instance, config, dialog, draw::{Canvas, scale}, eco::{self, RestoreResult}, guard,
+use crate::{Instance, config, dialog, draw::{Canvas, scale}, eco::{self, RestoreResult}, game, guard,
     pages::{self, Action, HEIGHT, Hit, Model, Page, WIDTH}, win::{self, wide}};
 
 const CLASS: &str = "JiahaoToolboxRust";
@@ -21,8 +21,23 @@ const EX_STYLE: u32 = WS_EX_APPWINDOW;
 const TRAY: u32 = WM_APP + 1;
 const FOCUS_CHANGED: u32 = WM_APP + 2;
 const GUARD_DONE: u32 = WM_APP + 3;
+const GAME_DONE: u32 = WM_APP + 4;
 const WATCH_TIMER: usize = 1;
 const FOREGROUND_TIMER: usize = 2;
+
+enum GameJobDone {
+    Scanned(io::Result<Vec<game::GameAppItem>>),
+    Entered {
+        res: game::EnterGameResult,
+        paused_eco: bool,
+        refreshed: Vec<game::GameAppItem>,
+    },
+    Exited {
+        res: game::ExitGameResult,
+        resume_eco: bool,
+        refreshed: Vec<game::GameAppItem>,
+    },
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GuardJobKind {
@@ -65,12 +80,13 @@ pub struct Window {
     tray: bool,
     loading_ui: bool,
     guard_rx: Option<mpsc::Receiver<GuardJobDone>>,
+    game_rx: Option<mpsc::Receiver<GameJobDone>>,
 }
 
 impl Window {
     pub fn new(model: Model, preview: bool, mutex: Option<Instance>, restore_message: u32) -> Self {
         Self { model, preview, mutex, restore_message, hwnd:null_mut(), dpi:96, canvas:None,
-            hits:Vec::new(), taskbar_message:0, hook:null_mut(), tray:false, loading_ui:false, guard_rx:None }
+            hits:Vec::new(), taskbar_message:0, hook:null_mut(), tray:false, loading_ui:false, guard_rx:None, game_rx:None }
     }
 
     pub fn start(&mut self, tray: bool, resume: bool) {
@@ -112,6 +128,7 @@ impl Window {
     }
 
     fn eco_log(&mut self, text: &str) { Model::log(&mut self.model.eco_log, text); }
+    fn game_log(&mut self, text: &str) { Model::log(&mut self.model.game_log, text); }
     fn guard_log(&mut self, text: &str) { Model::log(&mut self.model.guard_log, text); }
 
     fn save(&mut self) {
@@ -192,7 +209,14 @@ impl Window {
         if !self.tray { return; }
         let mut data = self.tray_data();
         data.uFlags = NIF_TIP;
-        copy_text(&mut data.szTip, if self.model.watching { "嘉豪工具箱（效率监控运行中）" } else { "嘉豪工具箱" });
+        let tip = if self.model.game_session.active {
+            "嘉豪工具箱（游戏模式运行中）"
+        } else if self.model.watching {
+            "嘉豪工具箱（效率监控运行中）"
+        } else {
+            "嘉豪工具箱"
+        };
+        copy_text(&mut data.szTip, tip);
         if let Some(info) = info {
             data.uFlags |= NIF_INFO;
             data.dwInfoFlags = NIIF_INFO;
@@ -211,6 +235,11 @@ impl Window {
     }
 
     fn shutdown(&mut self) {
+        if self.model.game_session.active && self.model.game_session.previous_power_guid.is_some() {
+            let mut logs = Vec::new();
+            game::restore_power_plan_if_needed(self.model.game_session.previous_power_guid.as_deref(), &mut logs);
+            self.model.game_session.previous_power_guid = None;
+        }
         unsafe {
             KillTimer(self.hwnd, WATCH_TIMER);
             KillTimer(self.hwnd, FOREGROUND_TIMER);
@@ -343,6 +372,199 @@ impl Window {
         }
     }
 
+    fn persist_game_selection(&mut self) {
+        let mut saved: std::collections::HashSet<String> = self
+            .model
+            .config
+            .game_mode_close_apps
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+        for item in &self.model.game_items {
+            if item.selected {
+                saved.insert(item.key.clone());
+            } else {
+                saved.remove(&item.key);
+            }
+        }
+        let mut list: Vec<String> = saved.into_iter().collect();
+        list.sort();
+        self.model.config.game_mode_close_apps = list;
+        self.save();
+    }
+
+    fn spawn_game_refresh(&mut self) {
+        if self.model.game_busy {
+            return;
+        }
+        self.model.game_busy = true;
+        let saved = self.model.config.game_mode_close_apps.clone();
+        let current_sel: std::collections::HashSet<String> = self
+            .model
+            .game_items
+            .iter()
+            .filter(|i| i.selected)
+            .map(|i| i.key.clone())
+            .collect();
+        let has_existing = !self.model.game_items.is_empty();
+        let (tx, rx) = mpsc::channel();
+        self.game_rx = Some(rx);
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let res = game::scan_game_candidates(&saved, has_existing.then_some(&current_sel));
+            let _ = tx.send(GameJobDone::Scanned(res));
+            unsafe { PostMessageW(hwnd_raw as HWND, GAME_DONE, 0, 0) };
+        });
+        self.invalidate();
+    }
+
+    fn toggle_game_mode(&mut self) {
+        if self.model.game_busy {
+            return;
+        }
+        if self.model.game_session.active {
+            // Exit game mode and optionally restore previously closed apps
+            let session = std::mem::take(&mut self.model.game_session);
+            let restore_apps = self.model.config.game_mode_restore_on_exit;
+            let resume_eco = session.paused_eco_watcher;
+            let saved = self.model.config.game_mode_close_apps.clone();
+            self.model.game_busy = true;
+            self.game_log("[执行] 正在退出游戏模式并恢复环境...");
+            let (tx, rx) = mpsc::channel();
+            self.game_rx = Some(rx);
+            let hwnd_raw = self.hwnd as usize;
+            thread::spawn(move || {
+                let res = game::exit_game_mode(session, restore_apps);
+                let refreshed = game::scan_game_candidates(&saved, None).unwrap_or_default();
+                let _ = tx.send(GameJobDone::Exited { res, resume_eco, refreshed });
+                unsafe { PostMessageW(hwnd_raw as HWND, GAME_DONE, 0, 0) };
+            });
+            self.invalidate();
+            return;
+        }
+
+        // Enter game mode: collect selected apps and confirm before closing
+        let targets: Vec<game::GameAppItem> = self
+            .model
+            .game_items
+            .iter()
+            .filter(|i| i.selected)
+            .cloned()
+            .collect();
+        if !targets.is_empty() {
+            let total_ram: f64 = targets.iter().map(|i| i.ram_mb).sum();
+            let total_vram: f64 = targets.iter().map(|i| i.vram_mb).sum();
+            let names: Vec<&str> = targets.iter().take(8).map(|i| i.display_name.as_str()).collect();
+            let suffix = if targets.len() > 8 {
+                format!(" 等共 {} 个应用", targets.len())
+            } else {
+                String::new()
+            };
+            let has_protected = targets.iter().any(|i| i.protected);
+            let mut prompt = format!(
+                "即将开启「游戏模式」并关闭以下 {} 个应用（预计释放约 {:.0} MB 内存 / {:.0} MB 显存）：\n\n{}{}\n\n请确认已保存重要文档或聊天草稿。{}",
+                targets.len(),
+                total_ram,
+                total_vram,
+                names.join("、"),
+                suffix,
+                if has_protected {
+                    "\n⚠ 注意：列表中包含硬件控温或网络代理类受保护软件，确认关闭吗？"
+                } else {
+                    "确认开启？"
+                }
+            );
+            if self.model.config.game_mode_restore_on_exit {
+                prompt.push_str("\n（退出游戏模式时将自动重新打开这些应用）");
+            }
+            if win::message(self.hwnd, &prompt, MB_YESNO | MB_ICONQUESTION) != IDYES {
+                return;
+            }
+        }
+
+        self.persist_game_selection();
+        let paused_eco = self.model.config.game_mode_pause_eco_watcher && self.model.watching;
+        if paused_eco {
+            self.watch(false);
+            self.game_log("[提示] 已暂停工具箱后台效率定时扫描，退出游戏模式后自动恢复。");
+        }
+
+        let opts = game::GameModeOptions {
+            graceful_close: self.model.config.game_mode_graceful_close,
+            switch_power_plan: self.model.config.game_mode_switch_power_plan,
+        };
+        let saved = self.model.config.game_mode_close_apps.clone();
+        self.model.game_busy = true;
+        self.game_log(&format!(
+            "[执行] 正在开启游戏模式（目标 {} 个应用，优雅关闭={}）...",
+            targets.len(),
+            if opts.graceful_close { "开" } else { "关" }
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.game_rx = Some(rx);
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let res = game::enter_game_mode(&targets, opts);
+            let refreshed = game::scan_game_candidates(&saved, None).unwrap_or_default();
+            let _ = tx.send(GameJobDone::Entered { res, paused_eco, refreshed });
+            unsafe { PostMessageW(hwnd_raw as HWND, GAME_DONE, 0, 0) };
+        });
+        self.invalidate();
+    }
+
+    fn poll_game_done(&mut self) {
+        let Some(rx) = self.game_rx.as_ref() else {
+            return;
+        };
+        let Ok(done) = rx.try_recv() else {
+            return;
+        };
+        self.game_rx = None;
+        self.model.game_busy = false;
+
+        match done {
+            GameJobDone::Scanned(Ok(items)) => {
+                let count = items.len();
+                self.model.game_items = items;
+                self.model.game_offset = self.model.game_offset.min(count.saturating_sub(9));
+                self.game_log(&format!("[成功] 已刷新运行中应用列表（共 {count} 项）。"));
+            }
+            GameJobDone::Scanned(Err(err)) => {
+                self.game_log(&format!("[失败] 刷新应用列表失败：{err}"));
+            }
+            GameJobDone::Entered { mut res, paused_eco, refreshed } => {
+                res.session.paused_eco_watcher = paused_eco;
+                for line in &res.logs {
+                    self.game_log(line);
+                }
+                self.model.game_session = res.session;
+                self.model.game_items = refreshed;
+                self.model.game_offset = 0;
+                self.tray_update(None);
+                self.refresh_eco();
+                if res.failed_apps > 0 {
+                    self.game_log(&format!("[提示] 有 {} 个应用未能关闭（可能以管理员运行），可点右上角普通模式提权后再试。", res.failed_apps));
+                }
+            }
+            GameJobDone::Exited { res, resume_eco, refreshed } => {
+                for line in &res.logs {
+                    self.game_log(line);
+                }
+                self.model.game_session = game::GameSession::default();
+                self.model.game_items = refreshed;
+                self.model.game_offset = 0;
+                self.tray_update(None);
+                if resume_eco {
+                    self.watch(true);
+                    self.game_log("[已恢复] 后台自动效率监控已重新开启。");
+                } else {
+                    self.refresh_eco();
+                }
+            }
+        }
+        self.invalidate();
+    }
+
     fn add(&mut self, app: config::App) {
         let existing = self.model.config.apps.iter().position(|item| {
             (!item.install_dir.is_empty() && eco::normalize(&item.install_dir).to_lowercase() == eco::normalize(&app.install_dir).to_lowercase())
@@ -387,6 +609,7 @@ impl Window {
                 self.model.page = page;
                 self.model.focus = None;
                 if page == Page::Eco { self.refresh_eco(); }
+                if page == Page::Game && !self.model.game_session.active { self.spawn_game_refresh(); }
             }
             Action::Refresh => {
                 self.refresh_eco();
@@ -398,6 +621,56 @@ impl Window {
             Action::EcoScrollPage(delta) => {
                 self.model.offset = self.model.offset.saturating_add_signed(delta as isize)
                     .min(self.model.config.apps.len().saturating_sub(10));
+            }
+            Action::ToggleGameMode => self.toggle_game_mode(),
+            Action::GameRefresh => self.spawn_game_refresh(),
+            Action::GameSelectHeavy => {
+                if !self.model.game_session.active && !self.model.game_busy {
+                    let count = game::select_heavy_items(&mut self.model.game_items);
+                    self.persist_game_selection();
+                    self.game_log(&format!("[提示] 已智能勾选 {count} 个高内存/高显存应用（自动跳过硬件与代理保护项）。"));
+                }
+            }
+            Action::GameClearSelection => {
+                if !self.model.game_session.active && !self.model.game_busy {
+                    for item in &mut self.model.game_items {
+                        item.selected = false;
+                    }
+                    self.persist_game_selection();
+                }
+            }
+            Action::GameToggleItem(index) => {
+                if !self.model.game_session.active && !self.model.game_busy {
+                    if let Some(item) = self.model.game_items.get_mut(index) {
+                        item.selected ^= true;
+                        self.persist_game_selection();
+                    }
+                }
+            }
+            Action::GameScrollPage(delta) => {
+                let len = if self.model.game_session.active {
+                    self.model.game_session.suspended_apps.len()
+                } else {
+                    self.model.game_items.len()
+                };
+                self.model.game_offset = self.model.game_offset.saturating_add_signed(delta as isize)
+                    .min(len.saturating_sub(9));
+            }
+            Action::GameOptGraceful => {
+                self.model.config.game_mode_graceful_close ^= true;
+                self.save();
+            }
+            Action::GameOptRestore => {
+                self.model.config.game_mode_restore_on_exit ^= true;
+                self.save();
+            }
+            Action::GameOptPauseEco => {
+                self.model.config.game_mode_pause_eco_watcher ^= true;
+                self.save();
+            }
+            Action::GameOptPowerPlan => {
+                self.model.config.game_mode_switch_power_plan ^= true;
+                self.save();
             }
             Action::Enable(index) if index < self.model.config.apps.len() => {
                 if self.model.config.apps[index].enabled { self.restore(Some(index)); }
@@ -656,12 +929,21 @@ impl Window {
     }
 
     fn tray_menu(&mut self) {
-        let toggle = if self.model.watching { "停止后台效率监控" } else { "开启后台效率监控" };
-        match popup(self.hwnd,&[(1,"显示嘉豪工具箱"),(2,toggle),(3,"打开防护与更新"),(0,""),(4,"退出嘉豪工具箱")]) {
+        let toggle_eco = if self.model.watching { "停止后台效率监控" } else { "开启后台效率监控" };
+        let toggle_game = if self.model.game_session.active { "退出游戏模式并恢复应用" } else { "打开游戏模式" };
+        match popup(self.hwnd,&[(1,"显示嘉豪工具箱"),(2,toggle_eco),(5,toggle_game),(3,"打开防护与更新"),(0,""),(4,"退出嘉豪工具箱")]) {
             1 => self.show(),
             2 => self.action(Action::ToggleWatch),
             3 => { self.action(Action::Nav(Page::Guard)); self.show(); }
             4 => self.exit(),
+            5 => {
+                if self.model.game_session.active {
+                    self.action(Action::ToggleGameMode);
+                } else {
+                    self.action(Action::Nav(Page::Game));
+                    self.show();
+                }
+            }
             _ => {}
         }
     }
@@ -809,6 +1091,17 @@ fn handle(state: &mut Window, hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
                     .min(state.model.config.apps.len().saturating_sub(10));
                 state.invalidate();
             }
+            WM_MOUSEWHEEL if state.model.page == Page::Game => {
+                let steps = ((wparam >> 16) as i16 as i32 / 120).signum();
+                let len = if state.model.game_session.active {
+                    state.model.game_session.suspended_apps.len()
+                } else {
+                    state.model.game_items.len()
+                };
+                state.model.game_offset = state.model.game_offset.saturating_add_signed(-steps as isize)
+                    .min(len.saturating_sub(9));
+                state.invalidate();
+            }
             WM_KEYDOWN => {
                 if wparam == VK_TAB as usize {
                     let actions: Vec<_> = state.hits.iter().map(|hit| hit.1).collect();
@@ -835,6 +1128,9 @@ fn handle(state: &mut Window, hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             }
             GUARD_DONE => {
                 state.poll_guard_done();
+            }
+            GAME_DONE => {
+                state.poll_game_done();
             }
             TRAY => match lparam as u32 {
                 WM_LBUTTONDBLCLK => state.show(),

@@ -4,6 +4,7 @@ use crate::{
     config::{Config, Store},
     draw::{Canvas, Font, Rect},
     eco::Eco,
+    game::{GameAppItem, GameSession},
     guard::{Guard, TamperState, Tone},
     win,
 };
@@ -33,16 +34,18 @@ pub enum Page {
     #[default]
     Overview,
     Eco,
+    Game,
     Guard,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Self; 4] = [Self::Overview, Self::Eco, Self::Guard, Self::Settings];
+    pub const ALL: [Self; 5] = [Self::Overview, Self::Eco, Self::Game, Self::Guard, Self::Settings];
     pub fn key(self) -> &'static str {
         match self {
             Self::Overview => "overview",
             Self::Eco => "eco",
+            Self::Game => "game",
             Self::Guard => "guard",
             Self::Settings => "settings",
         }
@@ -74,6 +77,17 @@ pub enum Action {
     Select(usize),
     Enable(usize),
     EcoScrollPage(i32),
+    // Game Mode actions
+    ToggleGameMode,
+    GameRefresh,
+    GameSelectHeavy,
+    GameClearSelection,
+    GameToggleItem(usize),
+    GameScrollPage(i32),
+    GameOptGraceful,
+    GameOptRestore,
+    GameOptPauseEco,
+    GameOptPowerPlan,
     Foreground,
     Priority,
     Poll,
@@ -114,6 +128,10 @@ pub struct Model {
     pub store: Store,
     pub eco: Eco,
     pub guard: Guard,
+    pub game_items: Vec<GameAppItem>,
+    pub game_session: GameSession,
+    pub game_offset: usize,
+    pub game_busy: bool,
     pub page: Page,
     pub admin: bool,
     pub guard_busy: bool,
@@ -125,6 +143,7 @@ pub struct Model {
     pub down: Option<Action>,
     pub focus: Option<Action>,
     pub eco_log: VecDeque<String>,
+    pub game_log: VecDeque<String>,
     pub guard_log: VecDeque<String>,
 }
 
@@ -145,6 +164,20 @@ impl Model {
                 if preview { "已读取当前应用与进程状态。" } else { "已载入效率管理配置。" },
             );
         }
+        let mut game_log = VecDeque::new();
+        let game_items = match crate::game::scan_game_candidates(&config.game_mode_close_apps, None) {
+            Ok(items) => {
+                Self::log(
+                    &mut game_log,
+                    &format!("[提示] 已扫描到 {} 个运行中应用（含内存与 GPU 专用显存占用）。", items.len()),
+                );
+                items
+            }
+            Err(err) => {
+                Self::log(&mut game_log, &format!("[警告] 扫描运行中应用失败：{err}"));
+                Vec::new()
+            }
+        };
         let mut guard_log = VecDeque::new();
         Self::log(&mut guard_log, "[提示] 已检测当前系统防护、更新与智能应用控制状态。");
         Self {
@@ -152,6 +185,10 @@ impl Model {
             store,
             eco,
             guard: Guard::read(),
+            game_items,
+            game_session: GameSession::default(),
+            game_offset: 0,
+            game_busy: false,
             page,
             admin: if preview && preview_admin { true } else { win::elevated() },
             guard_busy: false,
@@ -163,6 +200,7 @@ impl Model {
             down: None,
             focus: None,
             eco_log,
+            game_log,
             guard_log,
         }
     }
@@ -320,6 +358,17 @@ impl View<'_> {
                 line(&[(2, 15), (3, 7), (7, 4), (16, 2), (15, 9), (12, 14), (5, 15), (2, 17)]);
                 line(&[(4, 14), (8, 10), (12, 7)]);
             }
+            Page::Game => {
+                // Clean anti-aliased gamepad outline + D-pad + action buttons
+                line(&[
+                    (4, 5), (14, 5), (17, 8), (17, 13), (15, 15), (12, 12),
+                    (6, 12), (3, 15), (1, 13), (1, 8), (4, 5),
+                ]);
+                line(&[(4, 9), (8, 9)]);
+                line(&[(6, 7), (6, 11)]);
+                line(&[(12, 8), (13, 8)]);
+                line(&[(14, 10), (15, 10)]);
+            }
             Page::Guard => {
                 line(&[(9, 1), (16, 4), (15, 11), (12, 15), (9, 17), (4, 14), (2, 10), (2, 4), (9, 1)]);
                 line(&[(5, 8), (8, 11), (12, 6)]);
@@ -350,11 +399,12 @@ impl View<'_> {
             if admin { Tone::Green } else { Tone::Gray },
             (!admin).then_some(Action::Elevate),
         );
-        self.c.text(Rect(798, 14, 45, 24), "v2.0.2", Font::Mono, MUTED, DT_RIGHT);
+        self.c.text(Rect(798, 14, 45, 24), "v2.1.0", Font::Mono, MUTED, DT_RIGHT);
         for (page, label, y) in [
             (Page::Overview, "总览", 68),
             (Page::Eco, "效率管理", 112),
-            (Page::Guard, "防护与更新", 156),
+            (Page::Game, "游戏模式", 156),
+            (Page::Guard, "防护与更新", 200),
             (Page::Settings, "通用设置", 596),
         ] {
             let rect = Rect(12, y, 162, 38);
@@ -407,13 +457,25 @@ impl View<'_> {
         self.card(Rect(212, 540, 622, 52));
         let active = m.eco.matches.iter().flatten().filter(|item| item.process.eco == Some(true)).count();
         let count: usize = m.eco.matches.iter().map(Vec::len).sum();
+        let game_text = if m.game_session.active {
+            format!("已开启(省 {:.1}GB)", m.game_session.freed_ram_mb / 1024.0)
+        } else {
+            "未开启".into()
+        };
         self.text(
-            Rect(230, 550, 477, 32),
-            &format!("后台效率进程：{active} / {count} 个生效  ·  微软商店：{}", m.guard.store),
+            Rect(228, 550, 412, 32),
+            &format!("效率进程：{active}/{count}  ·  游戏模式：{game_text}  ·  商店：{}", m.guard.store),
             Font::Small,
             SECONDARY,
         );
-        self.button(Rect(726, 552, 92, 28), "刷新状态", Action::Refresh, ButtonStyle::Outline, !m.guard_busy);
+        self.button(
+            Rect(644, 552, 82, 28),
+            "游戏模式",
+            Action::Nav(Page::Game),
+            if m.game_session.active { ButtonStyle::SoftSuccess } else { ButtonStyle::SoftBlue },
+            true,
+        );
+        self.button(Rect(732, 552, 86, 28), "刷新状态", Action::Refresh, ButtonStyle::Outline, !m.guard_busy);
     }
 
     fn kv(&mut self, x: i32, y: i32, label: &str, value: &str, tone: Tone) {
@@ -562,6 +624,266 @@ impl View<'_> {
         }
     }
 
+    fn game(&mut self) {
+        self.title("游戏模式", "关闭选定后台应用释放内存与显存，游戏结束后按需自动恢复");
+        let m = self.model;
+        let active = m.game_session.active;
+        let idle = !m.game_busy;
+
+        let (pill_text, pill_tone) = if m.game_busy {
+            ("正在处理中...", Tone::Amber)
+        } else if active {
+            ("游戏模式运行中", Tone::Green)
+        } else {
+            ("游戏模式未开启", Tone::Gray)
+        };
+        self.pill(Rect(546, 71, 134, 26), pill_text, pill_tone, None);
+
+        let main_label = if active {
+            if m.config.game_mode_restore_on_exit && !m.game_session.suspended_apps.is_empty() {
+                "退出并恢复应用"
+            } else {
+                "退出游戏模式"
+            }
+        } else {
+            "开启游戏模式"
+        };
+        self.button(
+            Rect(688, 68, 146, 32),
+            main_label,
+            Action::ToggleGameMode,
+            if active { ButtonStyle::SoftSuccess } else { ButtonStyle::PrimaryBlue },
+            idle,
+        );
+
+        // Resource estimate + quick action bar
+        self.card(Rect(212, 124, 622, 46));
+        if active {
+            let summary = format!(
+                "已关闭 {} 项 · 约释放 {} 内存 / {} 显存",
+                m.game_session.suspended_apps.len(),
+                format_mb(m.game_session.freed_ram_mb),
+                format_mb(m.game_session.freed_vram_mb),
+            );
+            self.text(Rect(226, 134, 344, 26), &summary, Font::Bold, GREEN_TEXT);
+        } else {
+            let mut sel_count = 0usize;
+            let mut sel_ram = 0.0;
+            let mut sel_vram = 0.0;
+            for item in &m.game_items {
+                if item.selected {
+                    sel_count += 1;
+                    sel_ram += item.ram_mb;
+                    sel_vram += item.vram_mb;
+                }
+            }
+            let summary = if sel_count == 0 {
+                "勾选下方吃内存/显存的后台应用，或点「勾选高占用」一键选中".into()
+            } else {
+                format!(
+                    "已选 {sel_count} 项 · 预计释放 {} 内存 / {} 显存",
+                    format_mb(sel_ram),
+                    format_mb(sel_vram)
+                )
+            };
+            self.text(
+                Rect(226, 134, 346, 26),
+                &summary,
+                Font::Small,
+                if sel_count > 0 { BLUE_TEXT } else { SECONDARY },
+            );
+        }
+        self.button(Rect(578, 133, 76, 28), "刷新列表", Action::GameRefresh, ButtonStyle::Outline, idle);
+        self.button(Rect(660, 133, 90, 28), "勾选高占用", Action::GameSelectHeavy, ButtonStyle::SoftBlue, idle && !active);
+        self.button(Rect(756, 133, 64, 28), "清空", Action::GameClearSelection, ButtonStyle::Outline, idle && !active);
+
+        // Running apps / suspended apps list card (9 rows)
+        self.card(Rect(212, 178, 622, 294));
+        const VISIBLE_ROWS: usize = 9;
+        if active {
+            let total = m.game_session.suspended_apps.len();
+            let needs_scroll = total > VISIBLE_ROWS;
+            let table_w = if needs_scroll { 586 } else { 598 };
+            self.c.fill(Rect(224, 188, table_w, 24), 0xf0fdf4);
+            for (x, w, name) in [
+                (234, 152, "本次已关闭的应用"),
+                (390, 126, "主程序"),
+                (520, 76, "释放内存"),
+                (600, 74, "释放显存"),
+                (678, table_w - 458, "退出游戏模式时动作"),
+            ] {
+                self.text(Rect(x, 188, w, 24), name, Font::Small, GREEN_TEXT);
+            }
+            if total == 0 {
+                self.text(
+                    Rect(236, 224, 560, 26),
+                    "游戏模式已开启（本次未关闭任何后台应用）。点击右上角可随时退出。",
+                    Font::Body,
+                    MUTED,
+                );
+            } else {
+                let offset = m.game_offset.min(total.saturating_sub(VISIBLE_ROWS));
+                let restore_note = if m.config.game_mode_restore_on_exit {
+                    "退出时自动重新启动"
+                } else {
+                    "仅记录（不自动重开）"
+                };
+                for (row, app) in m.game_session.suspended_apps.iter().skip(offset).take(VISIBLE_ROWS).enumerate() {
+                    let y = 212 + row as i32 * 26;
+                    for (x, w, val, color) in [
+                        (234, 152, app.display_name.clone(), PRIMARY),
+                        (390, 126, app.primary_exe.clone(), SECONDARY),
+                        (520, 76, format_mb(app.ram_mb), GREEN_TEXT),
+                        (600, 74, if app.vram_mb >= 1.0 { format_mb(app.vram_mb) } else { "—".into() }, AMBER_TEXT),
+                        (678, table_w - 458, restore_note.into(), BLUE_TEXT),
+                    ] {
+                        self.text(Rect(x, y, w, 26), &val, Font::Small, color);
+                    }
+                    self.c.fill(Rect(224, y + 25, table_w, 1), HAIRLINE);
+                }
+                if needs_scroll {
+                    self.draw_scrollbar(814, 212, 234, offset, VISIBLE_ROWS, total, Action::GameScrollPage(-4), Action::GameScrollPage(4));
+                    self.c.text(
+                        Rect(560, 451, 262, 16),
+                        &format!("显示 {}-{} / 共 {} 项（滚轮翻页）", offset + 1, (offset + VISIBLE_ROWS).min(total), total),
+                        Font::Small,
+                        MUTED,
+                        DT_RIGHT,
+                    );
+                }
+            }
+        } else {
+            let total = m.game_items.len();
+            let needs_scroll = total > VISIBLE_ROWS;
+            let table_w = if needs_scroll { 586 } else { 598 };
+            self.c.fill(Rect(224, 188, table_w, 24), 0xf1f5f9);
+            for (x, w, name) in [
+                (248, 134, "应用名称"),
+                (386, 44, "进程"),
+                (434, 78, "内存 (RAM)"),
+                (516, 78, "显存 (VRAM)"),
+                (598, table_w - 378, "说明 / 保护"),
+            ] {
+                self.text(Rect(x, 188, w, 24), name, Font::Small, SECONDARY);
+            }
+            if total == 0 {
+                self.text(Rect(236, 224, 560, 26), "当前未发现可关闭的运行中用户应用，可点「刷新列表」重试。", Font::Body, MUTED);
+            } else {
+                let offset = m.game_offset.min(total.saturating_sub(VISIBLE_ROWS));
+                for (row, (i, item)) in m.game_items.iter().enumerate().skip(offset).take(VISIBLE_ROWS).enumerate() {
+                    let y = 212 + row as i32 * 26;
+                    let action = Action::GameToggleItem(i);
+                    let hovered = m.hover == Some(action) || m.focus == Some(action);
+                    if item.selected || hovered {
+                        self.c.fill(Rect(224, y, table_w, 26), if item.selected { 0xeff6ff } else { 0xf8fafc });
+                    }
+                    self.check_colored(Rect(228, y, 17, 26), "", item.selected, action, PRIMARY, idle);
+                    if idle {
+                        self.hits.push(Hit(Rect(245, y, table_w - 21, 26), action));
+                    }
+                    let ram_color = if item.ram_mb >= 500.0 { RED_TEXT } else if item.ram_mb >= 150.0 { AMBER_TEXT } else { PRIMARY };
+                    let (vram_str, vram_color) = if item.vram_mb >= 1.0 {
+                        (
+                            format_mb(item.vram_mb),
+                            if item.vram_mb >= 60.0 { RED_TEXT } else if item.vram_mb >= 20.0 { AMBER_TEXT } else { PRIMARY },
+                        )
+                    } else {
+                        ("—".into(), MUTED)
+                    };
+                    let (note, note_color) = if item.protected {
+                        ("硬件/代理保护（可手选）".to_owned(), BLUE_TEXT)
+                    } else if !item.window_title.is_empty() {
+                        (item.window_title.clone(), SECONDARY)
+                    } else {
+                        ("托盘 / 后台常驻".to_owned(), MUTED)
+                    };
+                    for (x, w, val, color) in [
+                        (248, 134, item.display_name.clone(), PRIMARY),
+                        (386, 44, format!("{} 个", item.pids.len()), SECONDARY),
+                        (434, 78, format_mb(item.ram_mb), ram_color),
+                        (516, 78, vram_str, vram_color),
+                        (598, table_w - 378, note, note_color),
+                    ] {
+                        self.text(Rect(x, y, w, 26), &val, Font::Small, color);
+                    }
+                    self.c.fill(Rect(224, y + 25, table_w, 1), HAIRLINE);
+                }
+                if needs_scroll {
+                    self.draw_scrollbar(814, 212, 234, offset, VISIBLE_ROWS, total, Action::GameScrollPage(-4), Action::GameScrollPage(4));
+                    self.c.text(
+                        Rect(560, 451, 262, 16),
+                        &format!("显示 {}-{} / 共 {} 项（滚轮翻页）", offset + 1, (offset + VISIBLE_ROWS).min(total), total),
+                        Font::Small,
+                        MUTED,
+                        DT_RIGHT,
+                    );
+                }
+            }
+        }
+
+        // Bottom strategy + operation log card
+        self.card(Rect(212, 480, 622, 156));
+        self.check_colored(
+            Rect(226, 487, 336, 20),
+            "优先优雅关闭（先发关闭信号，超时再结束残留）",
+            m.config.game_mode_graceful_close,
+            Action::GameOptGraceful,
+            PRIMARY,
+            idle,
+        );
+        self.check_colored(
+            Rect(574, 487, 246, 20),
+            "退出游戏模式时自动重开已关闭应用",
+            m.config.game_mode_restore_on_exit,
+            Action::GameOptRestore,
+            PRIMARY,
+            idle,
+        );
+        self.check_colored(
+            Rect(226, 510, 224, 20),
+            "游戏期间暂停后台效率扫描",
+            m.config.game_mode_pause_eco_watcher,
+            Action::GameOptPauseEco,
+            PRIMARY,
+            idle,
+        );
+        self.check_colored(
+            Rect(458, 510, 362, 20),
+            "临时切换高性能电源计划（使用 GHelper 建议关闭）",
+            m.config.game_mode_switch_power_plan,
+            Action::GameOptPowerPlan,
+            if m.config.game_mode_switch_power_plan { AMBER_TEXT } else { SECONDARY },
+            idle && !active,
+        );
+        self.logs(Rect(226, 536, 594, 90), &m.game_log);
+    }
+
+    fn draw_scrollbar(
+        &mut self,
+        track_x: i32,
+        track_y: i32,
+        track_h: i32,
+        offset: usize,
+        visible: usize,
+        total: usize,
+        up_action: Action,
+        down_action: Action,
+    ) {
+        self.c.rounded(Rect(track_x, track_y, 7, track_h), 3, 0xf1f5f9, 0xe2e8f0);
+        let max_offset = total.saturating_sub(visible).max(1);
+        let thumb_h = ((visible as i32 * track_h) / total as i32).clamp(26, track_h - 8);
+        let thumb_travel = (track_h - thumb_h).max(1);
+        let thumb_y = track_y + (offset as i32 * thumb_travel) / max_offset as i32;
+        self.c.rounded(Rect(track_x + 1, thumb_y, 5, thumb_h), 2, 0x94a3b8, 0x94a3b8);
+        if thumb_y > track_y {
+            self.hits.push(Hit(Rect(track_x - 2, track_y, 11, thumb_y - track_y), up_action));
+        }
+        let below_y = thumb_y + thumb_h;
+        if below_y < track_y + track_h {
+            self.hits.push(Hit(Rect(track_x - 2, below_y, 11, track_y + track_h - below_y), down_action));
+        }
+    }
+
     fn guard(&mut self) {
         self.title("防护与更新", "管理 Microsoft Defender、Windows 自动更新与智能应用控制");
         let m = self.model;
@@ -707,7 +1029,15 @@ impl View<'_> {
             if m.admin { ButtonStyle::SoftSuccess } else { ButtonStyle::PrimaryBlue },
             !m.admin,
         );
-        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.0.2 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
+        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.1.0 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
+    }
+}
+
+fn format_mb(mb: f64) -> String {
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb)
     }
 }
 
@@ -725,6 +1055,7 @@ pub fn draw(canvas: &Canvas, model: &Model) -> Vec<Hit> {
     match model.page {
         Page::Overview => view.overview(),
         Page::Eco => view.eco(),
+        Page::Game => view.game(),
         Page::Guard => view.guard(),
         Page::Settings => view.settings(),
     }

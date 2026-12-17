@@ -44,6 +44,12 @@ pub struct Config {
     pub disable_store_install_service: bool,
     pub hide_tray_icon: bool,
     pub migrated_from_legacy_eco: bool,
+    // Game Mode settings
+    pub game_mode_graceful_close: bool,
+    pub game_mode_restore_on_exit: bool,
+    pub game_mode_pause_eco_watcher: bool,
+    pub game_mode_switch_power_plan: bool,
+    pub game_mode_close_apps: Vec<String>,
 }
 
 impl Default for Config {
@@ -65,6 +71,11 @@ impl Default for Config {
             disable_store_install_service: false,
             hide_tray_icon: true,
             migrated_from_legacy_eco: false,
+            game_mode_graceful_close: true,
+            game_mode_restore_on_exit: true,
+            game_mode_pause_eco_watcher: true,
+            game_mode_switch_power_plan: false,
+            game_mode_close_apps: vec![],
         }
     }
 }
@@ -286,6 +297,10 @@ mod tests {
         let json: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["EnableForegroundExemption"], true);
         assert_eq!(json["Apps"][0]["PrimaryExe"], "client.exe");
+        assert!(config.game_mode_graceful_close);
+        assert!(config.game_mode_restore_on_exit);
+        assert!(config.game_mode_pause_eco_watcher);
+        assert!(!config.game_mode_switch_power_plan);
         assert_eq!(Config::from_json(&bytes).unwrap(), config);
     }
 

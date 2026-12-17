@@ -1,6 +1,6 @@
-# 嘉豪工具箱 (JiahaoToolbox) v2.0.0
+# 嘉豪工具箱 (JiahaoToolbox) v2.1.0
 
-原生 **Rust (x64)** 编写的 Windows 10/11 轻量单文件系统工具箱，整合**后台效率管理（EcoQoS）**与**系统防护/更新控制**，零外部运行时依赖、零桌面残留配置文件。
+原生 **Rust (x64)** 编写的 Windows 10/11 轻量单文件系统工具箱，整合**后台效率管理（EcoQoS）**、**游戏模式（内存/显存一键释放与恢复）**与**系统防护/更新控制**，零外部运行时依赖、零桌面残留配置文件。
 
 > 原 C# (.NET Framework 4.8) v1.0.1 版本保留在 Git 标签 `v1.0.1-csharp` 中。
 
@@ -12,6 +12,10 @@
   - 严格安装目录作用域 + 校验创建时间的父子进程树展开，避免误伤其他目录同名进程。
   - 基于 `SetWinEventHook` 的事件驱动前台自动豁免：目标应用切至前台立即精准恢复原优先级与 EcoQoS。
   - 首次修改前保存原始调度状态，取消勾选或「精准还原」仅恢复由本工具修改过的进程。
+- **游戏模式**：
+  - 实时读取当前运行中用户应用的 **内存（RAM）+ 专用 GPU 显存（VRAM，原生 PDH `Local Usage`）**，按资源占用降序展示。
+  - 内置硬件控温（如 GHelper）与网络代理保护白名单，支持「勾选高占用」一键选中并自动记住常用关闭清单。
+  - 采用两阶段安全关闭（先发 `WM_CLOSE` 优雅保存退出，超时再清理顽固残留进程），支持退出游戏模式一键重新打开本次关闭的应用、暂停工具箱后台轮询及可选电源计划切换。
 - **防护与更新**（按需 UAC 提权，默认普通模式启动以支持免 UAC 静默自启）：
   - **Microsoft Defender**：检测篡改保护（绝不绕过，开启时引导至安全中心）、一键停用/启用 Defender、添加程序目录排除项。
   - **Windows 自动更新**：默认采用「暂停系统更新至 2099 年 + 禁用 `WaaSMedicSvc`/`UsoSvc` 与计划任务」模式，保留 `wuauserv`/`dosvc`/`BITS`/`InstallService` 为手动，确保 **Microsoft Store 正常下载与更新应用**；同时提供显式可选的「彻底禁用底层服务」强力锁死模式（明确标明会影响微软商店），并支持一键启用/全面修复。
@@ -44,6 +48,7 @@ Start-Process -FilePath .\publish\JiahaoToolbox.exe -ArgumentList '--render-page
 - `src/pages.rs`、`src/draw.rs`、`src/dialog.rs`：四页 Fluent UI 声明式布局、GDI+ 双缓冲与 ClearType 文本绘制、原生模态对话框。
 - `src/config.rs`：配置读取、v1.0.1/旧版迁移与 `MoveFileExW` 原子保存。
 - `src/eco.rs`：EcoQoS 效率引擎、进程树匹配与精准还原。
+- `src/game.rs`：游戏模式引擎、原生 PDH GPU 专用显存检测、两阶段安全关闭与应用恢复。
 - `src/guard_acl.rs`：`TrustedInstaller` 令牌模拟与抗受限注册表 ACL 锁定/解锁助手。
 - `src/guard.rs`：Defender、Windows Update、Smart App Control 检测与控制逻辑。
 - `src/win.rs`：Win32 注册表、文件选择、COM `.lnk` 快捷方式解析与开机自启封装。
