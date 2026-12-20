@@ -64,7 +64,9 @@ pub fn is_game_protected(exe: &str) -> bool {
 }
 
 pub fn candidate_key(c: &Candidate) -> String {
-    if !c.app.install_dir.is_empty() {
+    if let Some((pkg, pub_id)) = eco::msix_package_family(&c.app.install_dir) {
+        format!("msix:{pkg}__{pub_id}")
+    } else if !c.app.install_dir.is_empty() {
         eco::normalize(&c.app.install_dir).to_lowercase()
     } else {
         format!("exe:{}", c.app.primary_exe.to_ascii_lowercase())
@@ -415,6 +417,9 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 pub fn enter_game_mode(targets: &[GameAppItem], opts: GameModeOptions) -> EnterGameResult {
+    if win::elevated() {
+        let _ = crate::guard_acl::enable_process_privilege("SeDebugPrivilege");
+    }
     let mut session = GameSession {
         active: true,
         ..GameSession::default()

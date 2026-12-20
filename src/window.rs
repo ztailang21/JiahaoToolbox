@@ -567,7 +567,8 @@ impl Window {
 
     fn add(&mut self, app: config::App) {
         let existing = self.model.config.apps.iter().position(|item| {
-            (!item.install_dir.is_empty() && eco::normalize(&item.install_dir).to_lowercase() == eco::normalize(&app.install_dir).to_lowercase())
+            (!item.install_dir.is_empty() && !app.install_dir.is_empty()
+                && eco::same_install_scope(&item.install_dir, &app.install_dir))
                 || (item.install_dir.is_empty() && (item.primary_exe.eq_ignore_ascii_case(&app.primary_exe)
                     || config::contains_exe(&item.known_exes, &app.primary_exe)))
         });
@@ -717,7 +718,10 @@ impl Window {
                     self.refresh_eco();
                 }
             }
-            Action::Apply => self.pass(None, false),
+            Action::Apply => {
+                self.model.eco.clear_denied_cache();
+                self.pass(None, false);
+            }
             Action::Restore => { self.watch(false); self.restore(None); self.refresh_eco(); }
             Action::Priority => {
                 let choice = popup(self.hwnd, &[(1,"低 (Idle)"),(2,"低于正常 (Below Normal)"),(3,"正常 (Normal)")]);

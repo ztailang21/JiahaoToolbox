@@ -26,8 +26,9 @@ const PROTECTED: [&str; 33] = [
 
 fn protected(exe: &str) -> bool {
     const SECURITY: &[&str] = &[
-        "msmpeng.exe", "mpcmdrun.exe", "nissrv.exe", "mssense.exe", "securityhealthservice.exe",
-        "securityhealthsystray.exe", "trustedinstaller.exe", "tiworker.exe", "mousocoreworker.exe",
+        "msmpeng.exe", "mpcmdrun.exe", "mpdefendercoreservice.exe", "nissrv.exe", "mssense.exe",
+        "securityhealthservice.exe", "securityhealthsystray.exe", "trustedinstaller.exe",
+        "tiworker.exe", "mousocoreworker.exe",
     ];
     PROTECTED.iter().chain(SECURITY).any(|name| name.eq_ignore_ascii_case(exe))
 }
@@ -45,8 +46,52 @@ fn path_key(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
 }
 
+/// Extracts (package_name, publisher_id) for MSIX/UWP apps under WindowsApps so app upgrades
+/// (version folder changes like OpenAI.Codex_26.1212... -> OpenAI.Codex_26.1215...) keep matching.
+pub fn msix_package_family(path: &str) -> Option<(String, String)> {
+    let key = path_key(path);
+    let marker = r"\windowsapps\";
+    let idx = key.find(marker)?;
+    let rest = &key[idx + marker.len()..];
+    let folder = rest.split('\\').next()?.trim();
+    if folder.is_empty() {
+        return None;
+    }
+    let (prefix, pub_id) = folder.rsplit_once("__")?;
+    if pub_id.is_empty() {
+        return None;
+    }
+    let pkg_name = prefix.split('_').next()?;
+    if pkg_name.is_empty() {
+        return None;
+    }
+    Some((pkg_name.to_owned(), pub_id.to_owned()))
+}
+
+pub fn same_install_scope(dir_a: &str, dir_b: &str) -> bool {
+    if dir_a.is_empty() || dir_b.is_empty() {
+        return false;
+    }
+    if path_key(&normalize(dir_a)) == path_key(&normalize(dir_b)) {
+        return true;
+    }
+    match (msix_package_family(dir_a), msix_package_family(dir_b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn within(path: &str, dir: &str) -> bool {
-    !dir.is_empty() && !path.is_empty() && path_key(path).starts_with(&path_key(&normalize(dir)))
+    if dir.is_empty() || path.is_empty() {
+        return false;
+    }
+    if path_key(path).starts_with(&path_key(&normalize(dir))) {
+        return true;
+    }
+    match (msix_package_family(path), msix_package_family(dir)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn windows_root() -> String {
@@ -295,9 +340,22 @@ fn match_apps(config: &mut Config, snapshot: &[Process], logs: &mut Vec<String>)
         let matches = tree_matches(app, &root, snapshot, &claimed);
         for item in &matches {
             claimed.insert(item.process.pid);
-            if within(&item.process.path, &root) && !config::contains_exe(&app.known_exes, &item.process.exe) {
-                app.known_exes.push(item.process.exe.clone());
-                logs.push(format!("[同目录学习] {} → {}", app.display_name, item.process.exe));
+            if !root.is_empty() && within(&item.process.path, &root) {
+                // If an MSIX/WindowsApps package updated to a newer version folder, auto-refresh install_dir
+                if msix_package_family(&root).is_some()
+                    && !path_key(&item.process.path).starts_with(&path_key(&normalize(&root)))
+                {
+                    let fresh_root = derive_root(&item.process.path);
+                    if !fresh_root.is_empty() && same_install_scope(&fresh_root, &root) {
+                        app.install_dir = fresh_root.clone();
+                        root = fresh_root;
+                        logs.push(format!("[自动更新商店目录] {} → {root}", app.display_name));
+                    }
+                }
+                if !config::contains_exe(&app.known_exes, &item.process.exe) {
+                    app.known_exes.push(item.process.exe.clone());
+                    logs.push(format!("[同目录学习] {} → {}", app.display_name, item.process.exe));
+                }
             }
         }
         output[i] = matches;
@@ -360,11 +418,16 @@ pub struct Eco {
     originals: HashMap<u32, Original>,
     last_foreground: HashMap<String, Instant>,
     last_trim: HashMap<u32, (u64, Instant)>,
+    denied_pids: HashMap<u32, u64>,
     pub matches: Vec<Vec<Match>>,
     pub foreground: Option<usize>,
 }
 
 impl Eco {
+    pub fn clear_denied_cache(&mut self) {
+        self.denied_pids.clear();
+    }
+
     pub fn managed(&self, p: &Process) -> bool {
         self.originals.get(&p.pid).is_some_and(|o| o.process.creation == p.creation && o.live())
     }
@@ -376,10 +439,14 @@ impl Eco {
         self.foreground = foreground(&snapshot, &self.matches, foreground_pid());
         self.originals.retain(|_, original| original.live());
         self.last_trim.retain(|pid, (created, _)| snapshot.iter().any(|p| p.pid == *pid && p.creation == *created));
+        self.denied_pids.retain(|pid, created| snapshot.iter().any(|p| p.pid == *pid && p.creation == *created));
         Ok(())
     }
 
     pub fn apply(&mut self, config: &mut Config, only: Option<usize>, trim: bool) -> io::Result<Vec<String>> {
+        if win::elevated() {
+            let _ = crate::guard_acl::enable_process_privilege("SeDebugPrivilege");
+        }
         let snapshot = snapshot()?;
         let mut logs = Vec::new();
         let matches = match_apps(config, &snapshot, &mut logs);
@@ -387,9 +454,11 @@ impl Eco {
         self.originals.retain(|_, original| original.live());
         let now = Instant::now();
         self.last_trim.retain(|pid, (created, _)| snapshot.iter().any(|p| p.pid == *pid && p.creation == *created));
+        self.denied_pids.retain(|pid, created| snapshot.iter().any(|p| p.pid == *pid && p.creation == *created));
         self.last_foreground.retain(|id, _| config.apps.iter().any(|app| app.id == *id));
 
         let settings = (priority(&config.priority_class), config.enable_efficiency_mode);
+        let is_admin = win::elevated();
         let mut applied = 0;
         let mut trimmed = 0;
         for (i, (app, processes)) in config.apps.iter().zip(&matches).enumerate() {
@@ -408,11 +477,24 @@ impl Eco {
             if !app.enabled || only.is_some_and(|index| index != i) { continue; }
             for item in processes {
                 let p = &item.process;
+                if self.denied_pids.get(&p.pid) == Some(&p.creation) {
+                    continue;
+                }
                 match self.apply_process(app, p, settings) {
                     Ok(true) => applied += 1,
                     Ok(false) => {}
                     Err(error) => {
-                        logs.push(format!("{} ({}) 设置失败：{error}", p.exe, p.pid));
+                        if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                            self.denied_pids.insert(p.pid, p.creation);
+                            let hint = if is_admin {
+                                "受系统内核/PPL 保护，已自动跳过"
+                            } else {
+                                "权限不足（SYSTEM/受保护进程），请切换管理员模式"
+                            };
+                            logs.push(format!("{} ({}) 跳过：{hint}", p.exe, p.pid));
+                        } else {
+                            logs.push(format!("{} ({}) 设置失败：{error}", p.exe, p.pid));
+                        }
                         continue;
                     }
                 }
@@ -795,6 +877,19 @@ mod tests {
         let matched = match_apps(&mut cfg, &snapshot, &mut Vec::new());
         assert_eq!(matched[0].len(), 1);
         assert_eq!(matched[0][0].process.pid, 400);
+        assert!(protected("MpDefenderCoreService.exe"));
+        assert_eq!(
+            msix_package_family(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"),
+            Some(("openai.codex".to_owned(), "2p2nqsd0c76g0".to_owned()))
+        );
+        assert!(same_install_scope(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0\app\",
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\"
+        ));
+        assert!(within(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0\app\"
+        ));
     }
 
     #[test]

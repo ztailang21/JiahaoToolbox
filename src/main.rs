@@ -109,6 +109,9 @@ fn run(args: &Arguments) -> io::Result<i32> {
     };
     let _com = Com::start()?;
     let _gdiplus = GdiPlus::start()?;
+    if !preview && win::elevated() {
+        let _ = guard_acl::enable_process_privilege("SeDebugPrivilege");
+    }
     unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX {
         dwSize:size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC:ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
     }); }

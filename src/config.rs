@@ -138,6 +138,32 @@ impl Config {
                 app.known_exes.insert(0, app.primary_exe.clone());
             }
         }
+        // Merge duplicate MSIX/WindowsApps package-family entries (e.g. multiple Codex versions)
+        let mut merged: Vec<App> = Vec::with_capacity(self.apps.len());
+        for app in self.apps.drain(..) {
+            if let Some(pos) = merged.iter().position(|existing| {
+                !existing.install_dir.is_empty()
+                    && !app.install_dir.is_empty()
+                    && crate::eco::same_install_scope(&existing.install_dir, &app.install_dir)
+                    && existing.primary_exe.eq_ignore_ascii_case(&app.primary_exe)
+            }) {
+                let target = &mut merged[pos];
+                target.enabled |= app.enabled;
+                // Prefer lexically newer version path (e.g. 26.1215 > 26.1117)
+                if app.install_dir.to_lowercase() > target.install_dir.to_lowercase() {
+                    target.install_dir = app.install_dir;
+                }
+                for exe in app.known_exes {
+                    if !contains_exe(&target.known_exes, &exe) {
+                        target.known_exes.push(exe);
+                    }
+                }
+            } else {
+                merged.push(app);
+            }
+        }
+        self.apps = merged;
+
         if self.poll_interval_seconds < 2 { self.poll_interval_seconds = 4; }
         if self.idle_trim_delay_seconds < 30 { self.idle_trim_delay_seconds = 180; }
         if self.trim_cooldown_seconds < 60 { self.trim_cooldown_seconds = 600; }
@@ -196,7 +222,11 @@ impl Store {
         match fs::read(&self.path) {
             Ok(bytes) => match Config::from_json(&bytes) {
                 Ok(mut config) => {
+                    let before_len = config.apps.len();
                     config.normalize();
+                    if !read_only && config.apps.len() != before_len {
+                        let _ = self.save(&config);
+                    }
                     return (config, None);
                 }
                 Err(error) => {
@@ -309,5 +339,35 @@ mod tests {
         let config = Config::presets();
         assert_eq!(config.apps.iter().map(|a| a.known_exes.len()).collect::<Vec<_>>(), [5, 7, 9]);
         assert!(config.apps.iter().all(|a| !a.enabled && a.install_dir.is_empty()));
+    }
+
+    #[test]
+    fn normalize_merges_duplicate_msix_versions_into_latest() {
+        let mut cfg = Config {
+            apps: vec![
+                App {
+                    id: "a1".into(),
+                    display_name: "Codex".into(),
+                    primary_exe: "ChatGPT.exe".into(),
+                    install_dir: r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0\app\".into(),
+                    known_exes: vec!["ChatGPT.exe".into()],
+                    enabled: false,
+                },
+                App {
+                    id: "a2".into(),
+                    display_name: "Codex".into(),
+                    primary_exe: "ChatGPT.exe".into(),
+                    install_dir: r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\".into(),
+                    known_exes: vec!["ChatGPT.exe".into(), "codex.exe".into()],
+                    enabled: true,
+                },
+            ],
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.apps.len(), 1);
+        assert!(cfg.apps[0].enabled);
+        assert!(cfg.apps[0].install_dir.contains("26.1215.2850.0"));
+        assert!(contains_exe(&cfg.apps[0].known_exes, "codex.exe"));
     }
 }

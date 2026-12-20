@@ -282,7 +282,7 @@ fn modal(owner: HWND, dpi: u32, items: Vec<Candidate>, already_added: Vec<bool>,
 fn is_existing_app(c: &Candidate, existing: &[App]) -> bool {
     existing.iter().any(|a| {
         if !c.app.install_dir.is_empty() && !a.install_dir.is_empty() {
-            eco::normalize(&c.app.install_dir).eq_ignore_ascii_case(&eco::normalize(&a.install_dir))
+            eco::same_install_scope(&c.app.install_dir, &a.install_dir)
         } else {
             a.primary_exe.eq_ignore_ascii_case(&c.app.primary_exe)
         }
