@@ -5,6 +5,7 @@ mod dialog;
 mod draw;
 mod eco;
 mod game;
+mod game_tune;
 mod guard;
 mod guard_acl;
 mod pages;

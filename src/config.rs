@@ -25,6 +25,28 @@ pub struct App {
     pub enabled: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct GameRule {
+    pub id: String,
+    pub display_name: String,
+    pub primary_exe: String,
+    pub install_dir: String,
+    pub enabled: bool,
+}
+
+impl GameRule {
+    pub fn new(display_name: String, primary_exe: String, install_dir: String) -> Self {
+        Self {
+            id: id(),
+            display_name,
+            primary_exe,
+            install_dir,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Config {
@@ -45,11 +67,17 @@ pub struct Config {
     pub hide_tray_icon: bool,
     pub migrated_from_legacy_eco: bool,
     // Game Mode settings
+    pub game_mode_auto_detect: bool,
+    pub game_mode_auto_detect_fullscreen: bool,
+    pub game_mode_boost_game_process: bool,
+    pub game_mode_throttle_background: bool,
+    pub game_mode_trim_bg_on_enter: bool,
     pub game_mode_graceful_close: bool,
     pub game_mode_restore_on_exit: bool,
     pub game_mode_pause_eco_watcher: bool,
     pub game_mode_switch_power_plan: bool,
     pub game_mode_close_apps: Vec<String>,
+    pub game_mode_games: Vec<GameRule>,
 }
 
 impl Default for Config {
@@ -71,11 +99,17 @@ impl Default for Config {
             disable_store_install_service: false,
             hide_tray_icon: true,
             migrated_from_legacy_eco: false,
+            game_mode_auto_detect: true,
+            game_mode_auto_detect_fullscreen: true,
+            game_mode_boost_game_process: true,
+            game_mode_throttle_background: true,
+            game_mode_trim_bg_on_enter: true,
             game_mode_graceful_close: true,
             game_mode_restore_on_exit: true,
             game_mode_pause_eco_watcher: true,
             game_mode_switch_power_plan: false,
             game_mode_close_apps: vec![],
+            game_mode_games: vec![],
         }
     }
 }
@@ -164,6 +198,13 @@ impl Config {
         }
         self.apps = merged;
 
+        let mut game_ids = std::collections::HashSet::new();
+        for game in &mut self.game_mode_games {
+            if game.id.trim().is_empty() || !game_ids.insert(game.id.to_ascii_lowercase()) {
+                game.id = id();
+                game_ids.insert(game.id.clone());
+            }
+        }
         if self.poll_interval_seconds < 2 { self.poll_interval_seconds = 4; }
         if self.idle_trim_delay_seconds < 30 { self.idle_trim_delay_seconds = 180; }
         if self.trim_cooldown_seconds < 60 { self.trim_cooldown_seconds = 600; }
@@ -327,6 +368,11 @@ mod tests {
         let json: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["EnableForegroundExemption"], true);
         assert_eq!(json["Apps"][0]["PrimaryExe"], "client.exe");
+        assert!(config.game_mode_auto_detect);
+        assert!(config.game_mode_auto_detect_fullscreen);
+        assert!(config.game_mode_boost_game_process);
+        assert!(config.game_mode_throttle_background);
+        assert!(config.game_mode_trim_bg_on_enter);
         assert!(config.game_mode_graceful_close);
         assert!(config.game_mode_restore_on_exit);
         assert!(config.game_mode_pause_eco_watcher);

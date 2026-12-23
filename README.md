@@ -1,21 +1,26 @@
-# 嘉豪工具箱 (JiahaoToolbox) v2.1.0
+# 嘉豪工具箱 (JiahaoToolbox) v2.2.0
 
-原生 **Rust (x64)** 编写的 Windows 10/11 轻量单文件系统工具箱，整合**后台效率管理（EcoQoS）**、**游戏模式（内存/显存一键释放与恢复）**与**系统防护/更新控制**，零外部运行时依赖、零桌面残留配置文件。
+原生 **Rust (x64)** 编写的 Windows 10/11 轻量单文件系统工具箱，整合**后台效率管理（EcoQoS）**、**游戏模式（全自动游戏感知 + 三层分级资源优化 + 可逆底层调优）**与**系统防护/更新控制**，零外部运行时依赖、零桌面残留配置文件。
 
 > 原 C# (.NET Framework 4.8) v1.0.1 版本保留在 Git 标签 `v1.0.1-csharp` 中。
 
 ## 核心功能
 
-- **总览**：一屏掌握后台效率监控状态、前台自动豁免状态，以及 Microsoft Defender、Windows 自动更新、智能应用控制与微软商店安装服务状态。
+- **总览**：一屏掌握后台效率监控状态、前台自动豁免状态、游戏模式/自动感知状态，以及 Microsoft Defender、Windows 自动更新、智能应用控制与微软商店安装服务状态。
 - **效率管理**：
   - 支持从运行中桌面应用选择（启用前预览可信安装目录与受影响进程路径）或手动选择 `.exe` / `.lnk` 快捷方式。
-  - 严格安装目录作用域 + 校验创建时间的父子进程树展开，避免误伤其他目录同名进程。
+  - 严格安装目录作用域 + 校验创建时间的父子进程树展开，支持 WindowsApps (MSIX) 跨版本同家族自动合并，避免误伤其他目录同名进程。
+  - 管理员模式下自动启用 `SeDebugPrivilege`，兼容 Session 0 服务与高权限加固进程，并对拒绝访问的 PID 做去重防刷屏。
   - 基于 `SetWinEventHook` 的事件驱动前台自动豁免：目标应用切至前台立即精准恢复原优先级与 EcoQoS。
   - 首次修改前保存原始调度状态，取消勾选或「精准还原」仅恢复由本工具修改过的进程。
-- **游戏模式**：
-  - 实时读取当前运行中用户应用的 **内存（RAM）+ 专用 GPU 显存（VRAM，原生 PDH `Local Usage`）**，按资源占用降序展示。
-  - 内置硬件控温（如 GHelper）与网络代理保护白名单，支持「勾选高占用」一键选中并自动记住常用关闭清单。
-  - 采用两阶段安全关闭（先发 `WM_CLOSE` 优雅保存退出，超时再清理顽固残留进程），支持退出游戏模式一键重新打开本次关闭的应用、暂停工具箱后台轮询及可选电源计划切换。
+- **游戏模式（v2.2.0 自动优化引擎）**：
+  - **双通道自动游戏感知**：后台每 3 秒轻量轮询 + 2 次连续命中防抖（约 6 秒）自动进入游戏模式，游戏退出防抖确认后自动还原；支持自定义游戏列表（内置 Steam / Epic / WeGame / Riot / HoYoPlay 一键扫描与手动 `.exe`/`.lnk` 添加）及可选的全屏 3D 高显存启发式检测（`SHQueryUserNotificationState` + 专用显存 >= 250 MB，内置浏览器/播放器/IDE/远程桌面防误判过滤）。
+  - **三层分级资源治理**：
+    1. **彻底关闭**：对勾选的浏览器、聊天/IDE 等重占用应用采用两阶段安全关闭（先发 `WM_CLOSE` 优雅保存退出，超时再清理残留），实测释放 RAM 与专用 GPU 显存（原生 PDH `Local Usage`）。
+    2. **压至 E-Core**：未勾选的普通后台应用自动下放至 `EcoQoS + Idle`（把后台锁在能效核，给游戏让出 P-Core）并在进入时执行一次性温和工作集整理（绝不游戏期间循环清内存制造卡顿）。
+    3. **保护与游戏提权**：内置硬件控温（如 GHelper）、网络代理与主流反作弊白名单绝不误杀；对检测到的游戏进程自动提升至 `HIGH_PRIORITY_CLASS` 并显式关闭 EcoQoS（遇到反作弊保护进程静默跳过，绝不硬刚或设为 `REALTIME`）。
+  - **可逆系统底层调优**：独立弹窗检测并支持一键应用/恢复默认 Windows `MMCSS\Tasks\Games`（`GPU Priority=8`、`Priority=6`、`Scheduling Category=High`、`SFIO Priority=High`）与 `SystemResponsiveness=10` / `NetworkThrottlingIndex=0xFFFFFFFF`，同时只读巡检 Windows 游戏模式、HAGS 与 Xbox Game DVR 状态。
+  - **精准无损还原**：退出游戏模式（或退出工具箱）时按 PID + 进程创建时间校验，精准恢复每个被调优/压核进程的原始优先级与 EcoQoS、恢复电源计划并可选重开本次关闭的应用。
 - **防护与更新**（按需 UAC 提权，默认普通模式启动以支持免 UAC 静默自启）：
   - **Microsoft Defender**：检测篡改保护（绝不绕过，开启时引导至安全中心）、一键停用/启用 Defender、添加程序目录排除项。
   - **Windows 自动更新**：默认采用「暂停系统更新至 2099 年 + 禁用 `WaaSMedicSvc`/`UsoSvc` 与计划任务」模式，保留 `wuauserv`/`dosvc`/`BITS`/`InstallService` 为手动，确保 **Microsoft Store 正常下载与更新应用**；同时提供显式可选的「彻底禁用底层服务」强力锁死模式（明确标明会影响微软商店），并支持一键启用/全面修复。
@@ -35,7 +40,7 @@ Start-Process -FilePath .\publish\JiahaoToolbox.exe -ArgumentList '--render-page
 
 - `build.ps1` 编译 Release（LTO + Strip）并输出到 `publish\JiahaoToolbox.exe`，打印文件大小与 SHA-256。
 - `build.rs` 使用纯 Rust 生成标准 AMD64 COFF `.rsrc` 对象，直接嵌入 `app.ico` 与 `app.manifest`（`asInvoker` + `PerMonitorV2`）。
-- 命令行参数：`--tray`、`--page=<overview|eco|guard|settings>`、`--resume-eco`、`--wait-pid=<pid>`、`--render-pages <dir>`（只读离屏截图模式，不改配置/不改系统）。
+- 命令行参数：`--tray`、`--page=<overview|eco|game|guard|settings>`、`--resume-eco`、`--wait-pid=<pid>`、`--render-pages <dir>`（只读离屏截图模式，不改配置/不改系统）。
 
 ## 配置文件
 
@@ -45,10 +50,11 @@ Start-Process -FilePath .\publish\JiahaoToolbox.exe -ArgumentList '--render-page
 
 - `src/main.rs`：命令行解析、单实例互斥体与消息唤醒、Win32 消息循环与 panic 日志。
 - `src/window.rs`：主窗口事件、系统托盘、`SetWinEventHook` 前台监听、后台防护工作线程。
-- `src/pages.rs`、`src/draw.rs`、`src/dialog.rs`：四页 Fluent UI 声明式布局、GDI+ 双缓冲与 ClearType 文本绘制、原生模态对话框。
+- `src/pages.rs`、`src/draw.rs`、`src/dialog.rs`：五页 Fluent UI 声明式布局、GDI+ 双缓冲与 ClearType 文本绘制、原生模态对话框（含运行中应用选择、游戏列表管理与底层调优弹窗）。
 - `src/config.rs`：配置读取、v1.0.1/旧版迁移与 `MoveFileExW` 原子保存。
 - `src/eco.rs`：EcoQoS 效率引擎、进程树匹配与精准还原。
-- `src/game.rs`：游戏模式引擎、原生 PDH GPU 专用显存检测、两阶段安全关闭与应用恢复。
+- `src/game.rs`：游戏模式引擎、原生 PDH GPU 专用显存检测、双通道游戏感知、三层分级治理、两阶段安全关闭与进程/应用精准还原。
+- `src/game_tune.rs`：Windows MMCSS/多媒体网络底层游戏参数读写与 Steam/常见游戏目录扫描。
 - `src/guard_acl.rs`：`TrustedInstaller` 令牌模拟与抗受限注册表 ACL 锁定/解锁助手。
 - `src/guard.rs`：Defender、Windows Update、Smart App Control 检测与控制逻辑。
 - `src/win.rs`：Win32 注册表、文件选择、COM `.lnk` 快捷方式解析与开机自启封装。

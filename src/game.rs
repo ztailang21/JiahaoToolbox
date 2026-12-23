@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
     io,
+    mem::{size_of, zeroed},
     os::windows::process::CommandExt,
     path::Path,
     process::Command,
@@ -12,20 +13,29 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::*,
-    System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, Threading::*},
-    UI::WindowsAndMessaging::*,
+    Graphics::Gdi::*,
+    System::{
+        LibraryLoader::{GetProcAddress, LoadLibraryW},
+        Threading::*,
+    },
+    UI::{
+        Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
+        WindowsAndMessaging::*,
+    },
 };
 
 use crate::{
+    config::GameRule,
     eco::{self, Candidate},
     win::{self, Handle, from_wide, wide},
 };
 
 const HIGH_PERF_SCHEME_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 const MAX_SANE_VRAM_BYTES: f64 = 64.0 * 1024.0 * 1024.0 * 1024.0;
+const FULLSCREEN_VRAM_THRESHOLD_MB: f64 = 250.0;
 
-// Hardware control, GPU overlays, audio, and network proxy/accelerator processes that should not be
-// auto-selected by "Select Heavy Apps" (user may still check them manually if desired).
+// Hardware control, GPU overlays, audio, anti-cheat, and network proxy/accelerator processes
+// that must never be auto-closed or auto-throttled into E-Cores.
 const GAME_PROTECTED_EXES: &[&str] = &[
     "ghelper.exe",
     "asmonitorcontrol.exe",
@@ -55,12 +65,70 @@ const GAME_PROTECTED_EXES: &[&str] = &[
     "razercentral.exe",
     "audiodg.exe",
     "windhawk.exe",
+    // Anti-cheat services & helpers
+    "vgc.exe",
+    "vgtray.exe",
+    "beservice.exe",
+    "bedaisy.exe",
+    "easyanticheat.exe",
+    "easyanticheat_eos.exe",
+    "sguard64.exe",
+    "sguardsvc64.exe",
+    "ace-tray.exe",
+    "anticheat.exe",
+];
+
+// Non-game apps that can legitimately go fullscreen with >250MB VRAM (browsers, IDEs, players, remote desktop).
+const NON_GAME_FULLSCREEN_EXES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "code.exe",
+    "antigravity.exe",
+    "cursor.exe",
+    "windsurf.exe",
+    "chatgpt.exe",
+    "devenv.exe",
+    "idea64.exe",
+    "clion64.exe",
+    "pycharm64.exe",
+    "potplayermini64.exe",
+    "potplayermini.exe",
+    "vlc.exe",
+    "mpv.exe",
+    "bilibili.exe",
+    "douyin.exe",
+    "obs64.exe",
+    "mstsc.exe",
+    "gameviewer.exe",
+    "sunshine.exe",
+    "moonlight.exe",
+    "powerpnt.exe",
+    "winword.exe",
+    "excel.exe",
+    "wps.exe",
+    "photoshop.exe",
+    "premiere.exe",
+    "blender.exe",
+    "gemini.exe",
+    "sharex.exe",
+    "snippingtool.exe",
 ];
 
 pub fn is_game_protected(exe: &str) -> bool {
-    GAME_PROTECTED_EXES
-        .iter()
-        .any(|&p| p.eq_ignore_ascii_case(exe))
+    let lower = exe.to_ascii_lowercase();
+    GAME_PROTECTED_EXES.iter().any(|&p| p == lower)
+        || lower.contains("anticheat")
+        || lower.contains("battleye")
+}
+
+pub fn is_non_game_fullscreen_app(exe: &str) -> bool {
+    let lower = exe.to_ascii_lowercase();
+    NON_GAME_FULLSCREEN_EXES.iter().any(|&p| p == lower) || is_game_protected(exe)
 }
 
 pub fn candidate_key(c: &Candidate) -> String {
@@ -79,12 +147,21 @@ pub struct GameAppItem {
     pub display_name: String,
     pub primary_exe: String,
     pub exe_path: String,
-    pub window_title: String,
     pub pids: Vec<u32>,
     pub ram_mb: f64,
     pub vram_mb: f64,
     pub protected: bool,
     pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DetectedGame {
+    pub key: String,
+    pub display_name: String,
+    pub primary_exe: String,
+    pub pids: Vec<u32>,
+    pub vram_mb: f64,
+    pub via_rule: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -97,19 +174,53 @@ pub struct SuspendedApp {
     pub vram_mb: f64,
 }
 
+#[derive(Clone)]
+pub struct SavedProcState {
+    pub pid: u32,
+    pub creation: u64,
+    pub exe: String,
+    pub orig_priority: Option<u32>,
+    pub orig_power: Option<PROCESS_POWER_THROTTLING_STATE>,
+}
+
+impl std::fmt::Debug for SavedProcState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedProcState")
+            .field("pid", &self.pid)
+            .field("creation", &self.creation)
+            .field("exe", &self.exe)
+            .field("orig_priority", &self.orig_priority)
+            .field(
+                "orig_power",
+                &self.orig_power.map(|p| (p.ControlMask, p.StateMask)),
+            )
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GameSession {
     pub active: bool,
+    pub auto_triggered: bool,
+    pub game_key: Option<String>,
+    pub game_name: Option<String>,
     pub suspended_apps: Vec<SuspendedApp>,
+    pub throttled_procs: Vec<SavedProcState>,
+    pub boosted_procs: Vec<SavedProcState>,
     pub freed_ram_mb: f64,
     pub freed_vram_mb: f64,
+    pub trimmed_bg_procs: usize,
     pub previous_power_guid: Option<String>,
     pub paused_eco_watcher: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct GameModeOptions {
+    pub auto_triggered: bool,
     pub graceful_close: bool,
+    pub boost_game_process: bool,
+    pub throttle_background: bool,
+    pub trim_bg_on_enter: bool,
     pub switch_power_plan: bool,
 }
 
@@ -122,6 +233,8 @@ pub struct EnterGameResult {
 
 #[derive(Clone, Debug)]
 pub struct ExitGameResult {
+    pub restored_apps: usize,
+    pub restored_procs: usize,
     pub logs: Vec<String>,
 }
 
@@ -177,8 +290,6 @@ pub fn parse_gpu_instance_pid(instance_name: &str) -> Option<u32> {
     pid_part.parse::<u32>().ok().filter(|&pid| pid > 4)
 }
 
-/// Reads per-PID dedicated GPU memory (Local Usage, matching Task Manager Dedicated GPU memory) in MB.
-/// Dynamically loads pdh.dll so missing performance DLLs on stripped Windows never block startup.
 pub fn query_gpu_vram_by_pid() -> HashMap<u32, f64> {
     let mut map: HashMap<u32, f64> = HashMap::new();
     unsafe {
@@ -241,7 +352,6 @@ pub fn query_gpu_vram_by_pid() -> HashMap<u32, f64> {
             if !val.is_finite() || val <= 0.0 || val > MAX_SANE_VRAM_BYTES {
                 continue;
             }
-            // Read NUL-terminated UTF-16 instance name safely
             let mut len = 0usize;
             while len < 260 && *item.sz_name.add(len) != 0 {
                 len += 1;
@@ -255,6 +365,138 @@ pub fn query_gpu_vram_by_pid() -> HashMap<u32, f64> {
         }
     }
     map
+}
+
+// ========================
+// Automatic Game Detection (Custom Rules + Fullscreen 3D Heuristic)
+// ========================
+
+fn is_foreground_fullscreen() -> (bool, u32) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return (false, 0);
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut fg_pid);
+        if fg_pid <= 4 {
+            return (false, 0);
+        }
+
+        // Check exclusive D3D fullscreen via Windows Shell notification state
+        let mut quns = 0i32;
+        if SHQueryUserNotificationState(&mut quns) == 0 && quns == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return (true, fg_pid);
+        }
+
+        // Check borderless fullscreen window covering entire monitor bounds
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return (false, fg_pid);
+        }
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            return (false, fg_pid);
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return (false, fg_pid);
+        }
+        let mon = mi.rcMonitor;
+        let covers = wr.left <= mon.left + 2
+            && wr.top <= mon.top + 2
+            && wr.right >= mon.right - 2
+            && wr.bottom >= mon.bottom - 2;
+        (covers, fg_pid)
+    }
+}
+
+fn rule_matches_candidate(rule: &GameRule, c: &Candidate) -> bool {
+    if !rule.enabled {
+        return false;
+    }
+    if !rule.install_dir.is_empty() && !c.app.install_dir.is_empty()
+        && eco::same_install_scope(&rule.install_dir, &c.app.install_dir)
+    {
+        return true;
+    }
+    if !rule.primary_exe.is_empty() {
+        if c.app.primary_exe.eq_ignore_ascii_case(&rule.primary_exe) {
+            return true;
+        }
+        if c.processes.iter().any(|m| m.process.exe.eq_ignore_ascii_case(&rule.primary_exe)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects whether a registered game or a fullscreen 3D high-VRAM game is currently running.
+pub fn detect_running_game(rules: &[GameRule], auto_detect_fullscreen: bool) -> Option<DetectedGame> {
+    let candidates = eco::scan_running().ok()?;
+    let vram_by_pid = query_gpu_vram_by_pid();
+
+    // Channel 1: Explicit user-configured game rules (highest priority, zero false positives)
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        if let Some(c) = candidates.iter().find(|c| rule_matches_candidate(rule, c)) {
+            let pids: Vec<u32> = c.processes.iter().map(|m| m.process.pid).collect();
+            let vram_mb: f64 = pids.iter().filter_map(|p| vram_by_pid.get(p)).copied().sum();
+            let name = if rule.display_name.is_empty() {
+                c.app.display_name.clone()
+            } else {
+                rule.display_name.clone()
+            };
+            return Some(DetectedGame {
+                key: candidate_key(c),
+                display_name: name,
+                primary_exe: c.app.primary_exe.clone(),
+                pids,
+                vram_mb,
+                via_rule: true,
+            });
+        }
+    }
+
+    // Channel 2: Optional smart fullscreen 3D + high-VRAM heuristic
+    if auto_detect_fullscreen {
+        let (is_fs, fg_pid) = is_foreground_fullscreen();
+        if is_fs && fg_pid > 4 {
+            if let Some(c) = candidates.iter().find(|c| c.processes.iter().any(|m| m.process.pid == fg_pid)) {
+                if !is_non_game_fullscreen_app(&c.app.primary_exe) {
+                    let pids: Vec<u32> = c.processes.iter().map(|m| m.process.pid).collect();
+                    let vram_mb: f64 = pids.iter().filter_map(|p| vram_by_pid.get(p)).copied().sum();
+                    if vram_mb >= FULLSCREEN_VRAM_THRESHOLD_MB {
+                        return Some(DetectedGame {
+                            key: candidate_key(c),
+                            display_name: c.app.display_name.clone(),
+                            primary_exe: c.app.primary_exe.clone(),
+                            pids,
+                            vram_mb,
+                            via_rule: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Fast check whether the tracked game of an active auto-triggered session is still alive.
+pub fn is_tracked_game_running(game_key: &str, rules: &[GameRule]) -> bool {
+    let Ok(candidates) = eco::scan_running() else { return true; };
+    if candidates.iter().any(|c| candidate_key(c) == game_key) {
+        return true;
+    }
+    rules
+        .iter()
+        .filter(|r| r.enabled)
+        .any(|r| candidates.iter().any(|c| rule_matches_candidate(r, c)))
 }
 
 // ========================
@@ -290,7 +532,6 @@ pub fn scan_game_candidates(
                 display_name: c.app.display_name,
                 primary_exe: c.app.primary_exe,
                 exe_path: c.path,
-                window_title: c.title,
                 pids,
                 ram_mb: c.total_mb,
                 vram_mb,
@@ -306,7 +547,6 @@ pub fn scan_game_candidates(
 
 pub fn sort_game_items(items: &mut [GameAppItem]) {
     items.sort_by(|a, b| {
-        // Put non-protected heavy consumers at the top so gamers immediately see RAM/VRAM hogs
         a.protected
             .cmp(&b.protected)
             .then_with(|| {
@@ -331,7 +571,7 @@ pub fn select_heavy_items(items: &mut [GameAppItem]) -> usize {
 }
 
 // ========================
-// Power Plan Helpers
+// Power Plan & Process Scheduling Helpers
 // ========================
 
 pub fn parse_powercfg_guid(output: &str) -> Option<String> {
@@ -380,8 +620,147 @@ pub fn restore_power_plan_if_needed(previous_guid: Option<&str>, logs: &mut Vec<
     }
 }
 
+fn query_creation_time(handle: HANDLE) -> u64 {
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) } != 0 {
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+    } else {
+        0
+    }
+}
+
+fn query_power_state(handle: HANDLE) -> Option<PROCESS_POWER_THROTTLING_STATE> {
+    let mut state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: 0,
+        StateMask: 0,
+    };
+    let ok = unsafe {
+        GetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    (ok != 0).then_some(state)
+}
+
+fn set_power_state(handle: HANDLE, mut state: PROCESS_POWER_THROTTLING_STATE) -> bool {
+    unsafe {
+        SetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        ) != 0
+    }
+}
+
+/// Applies either "Boost for P-Core Game" (High priority + EcoQoS off) or "Throttle to E-Core" (Idle + EcoQoS on).
+/// Returns SavedProcState when any scheduling property was modified so we can restore it cleanly on exit.
+fn adjust_process_scheduling(
+    pid: u32,
+    exe: &str,
+    boost: bool,
+    trim_once: bool,
+) -> Result<Option<SavedProcState>, i32> {
+    let base_rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
+    let (h, can_trim) = if trim_once {
+        if let Some(h) = Handle::new(unsafe { OpenProcess(base_rights | PROCESS_SET_QUOTA, 0, pid) }) {
+            (h, true)
+        } else if let Some(h) = Handle::new(unsafe { OpenProcess(base_rights, 0, pid) }) {
+            (h, false)
+        } else {
+            return Err(unsafe { GetLastError() as i32 });
+        }
+    } else if let Some(h) = Handle::new(unsafe { OpenProcess(base_rights, 0, pid) }) {
+        (h, false)
+    } else {
+        return Err(unsafe { GetLastError() as i32 });
+    };
+    let creation = query_creation_time(h.0);
+    let before_prio = unsafe { GetPriorityClass(h.0) };
+    let before_power = query_power_state(h.0);
+
+    let target_prio = if boost { HIGH_PRIORITY_CLASS } else { IDLE_PRIORITY_CLASS };
+    let mut saved_prio = None;
+    let mut saved_power = None;
+
+    if before_prio != 0 && before_prio != target_prio && before_prio != REALTIME_PRIORITY_CLASS {
+        if unsafe { SetPriorityClass(h.0, target_prio) } != 0 {
+            saved_prio = Some(before_prio);
+        }
+    }
+
+    if let Some(before) = before_power {
+        let bit = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let desired = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: before.ControlMask | bit,
+            StateMask: if boost { before.StateMask & !bit } else { before.StateMask | bit },
+        };
+        if (before.ControlMask, before.StateMask) != (desired.ControlMask, desired.StateMask)
+            && set_power_state(h.0, desired)
+        {
+            saved_power = Some(before);
+        }
+    }
+
+    if can_trim {
+        unsafe { SetProcessWorkingSetSize(h.0, usize::MAX, usize::MAX) };
+    }
+
+    if saved_prio.is_some() || saved_power.is_some() {
+        Ok(Some(SavedProcState {
+            pid,
+            creation,
+            exe: exe.to_owned(),
+            orig_priority: saved_prio,
+            orig_power: saved_power,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn restore_saved_processes(list: &[SavedProcState]) -> usize {
+    let mut restored = 0usize;
+    for item in list {
+        let Some(h) = Handle::new(unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, 0, item.pid)
+        }) else {
+            continue;
+        };
+        if item.creation > 0 {
+            let live_ct = query_creation_time(h.0);
+            if live_ct != 0 && live_ct != item.creation {
+                continue; // PID reused, never touch
+            }
+        }
+        let mut any_ok = false;
+        if let Some(p) = item.orig_power {
+            if set_power_state(h.0, p) {
+                any_ok = true;
+            }
+        }
+        if let Some(prio) = item.orig_priority {
+            if unsafe { SetPriorityClass(h.0, prio) } != 0 {
+                any_ok = true;
+            }
+        }
+        if any_ok {
+            restored += 1;
+        }
+    }
+    restored
+}
+
 // ========================
-// Two-Stage Safe Process Closer
+// Two-Stage Close + 3-Tier Optimization Enter / Exit
 // ========================
 
 struct CloseWindowCtx {
@@ -397,10 +776,8 @@ unsafe extern "system" fn send_wm_close_enum(hwnd: HWND, lparam: LPARAM) -> wind
         let mut pid = 0u32;
         if GetWindowThreadProcessId(hwnd, &mut pid) != 0 {
             let ctx = &mut *(lparam as *mut CloseWindowCtx);
-            if ctx.pids.contains(&pid) {
-                if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
-                    ctx.sent += 1;
-                }
+            if ctx.pids.contains(&pid) && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                ctx.sent += 1;
             }
         }
     }
@@ -416,54 +793,80 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-pub fn enter_game_mode(targets: &[GameAppItem], opts: GameModeOptions) -> EnterGameResult {
+pub fn enter_game_mode(
+    close_targets: &[GameAppItem],
+    all_running: &[GameAppItem],
+    detected_game: Option<&DetectedGame>,
+    opts: GameModeOptions,
+) -> EnterGameResult {
     if win::elevated() {
         let _ = crate::guard_acl::enable_process_privilege("SeDebugPrivilege");
     }
+
     let mut session = GameSession {
         active: true,
+        auto_triggered: opts.auto_triggered,
+        game_key: detected_game.map(|g| g.key.clone()),
+        game_name: detected_game.map(|g| g.display_name.clone()),
         ..GameSession::default()
     };
     let mut logs = Vec::new();
 
-    // 1. Optional power plan switch (off by default to respect GHelper / OEM controllers)
+    if let Some(game) = detected_game {
+        logs.push(format!(
+            "[识别游戏] 《{}》（{} · 显存 {:.0} MB · {}）",
+            game.display_name,
+            game.primary_exe,
+            game.vram_mb,
+            if game.via_rule { "游戏清单" } else { "全屏3D自动探测" }
+        ));
+    }
+
+    // Never close the currently detected game itself even if accidentally checked
+    let game_key_ref = detected_game.map(|g| g.key.as_str());
+    let game_pids: HashSet<u32> = detected_game
+        .map(|g| g.pids.iter().copied().collect())
+        .unwrap_or_default();
+    let effective_close: Vec<&GameAppItem> = close_targets
+        .iter()
+        .filter(|app| game_key_ref != Some(app.key.as_str()))
+        .collect();
+    let close_keys: HashSet<&str> = effective_close.iter().map(|a| a.key.as_str()).collect();
+
+    // 1. Optional power plan switch (off by default to respect GHelper)
     if opts.switch_power_plan {
         if let Some(prev) = get_active_power_guid() {
             if prev.eq_ignore_ascii_case(HIGH_PERF_SCHEME_GUID) {
                 logs.push("[提示] 当前已处于高性能电源计划，保持不变。".into());
             } else if set_active_power_guid(HIGH_PERF_SCHEME_GUID) {
                 session.previous_power_guid = Some(prev);
-                logs.push("[成功] 已临时切换至 Windows 高性能电源计划（退出游戏模式时自动还原）。".into());
+                logs.push("[成功] 已临时切换至 Windows 高性能电源计划（退出时自动还原）。".into());
             } else {
-                logs.push("[提示] 当前系统未启用标准高性能电源计划（可能由现代待机/GHelper 接管），已跳过切换。".into());
+                logs.push("[提示] 当前系统未启用标准高性能电源计划（可能由 GHelper 接管），已跳过切换。".into());
             }
         }
     }
 
-    if targets.is_empty() {
-        logs.push("[提示] 未勾选任何待关闭应用，仅开启游戏模式状态。".into());
-        return EnterGameResult {
-            session,
-            failed_apps: 0,
-            logs,
-        };
-    }
+    // 2. Tier 1: Two-stage close heavy selected apps to reclaim RAM + VRAM
+    let all_close_pids: HashSet<u32> = effective_close
+        .iter()
+        .flat_map(|t| t.pids.iter().copied())
+        .filter(|pid| !game_pids.contains(pid))
+        .collect();
 
-    // 2. Stage 1: Send WM_CLOSE concurrently to all selected applications' visible windows
-    let all_target_pids: HashSet<u32> = targets.iter().flat_map(|t| t.pids.iter().copied()).collect();
-    if opts.graceful_close && !all_target_pids.is_empty() {
+    if opts.graceful_close && !all_close_pids.is_empty() {
         let mut ctx = CloseWindowCtx {
-            pids: all_target_pids.clone(),
+            pids: all_close_pids.clone(),
             sent: 0,
         };
         unsafe {
             EnumWindows(Some(send_wm_close_enum), (&mut ctx as *mut CloseWindowCtx) as LPARAM);
         }
         if ctx.sent > 0 {
-            logs.push(format!("[优雅关闭] 已向 {} 个应用窗口发送关闭请求，等待安全保存退出...", ctx.sent));
+            logs.push(format!("[优雅关闭] 已向 {} 个窗口发送关闭信号，等待安全退出...", ctx.sent));
             let deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < deadline {
-                if !all_target_pids.iter().any(|&pid| is_pid_alive(pid)) {
+                if !all_close_pids.iter().any(|&pid| is_pid_alive(pid)) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(120));
@@ -471,17 +874,19 @@ pub fn enter_game_mode(targets: &[GameAppItem], opts: GameModeOptions) -> EnterG
         }
     }
 
-    // 3. Stage 2: Terminate any remaining stubborn/background child processes per selected app
     let mut closed_apps = 0usize;
     let mut closed_procs = 0usize;
     let mut failed_apps = 0usize;
 
-    for app in targets {
+    for app in &effective_close {
         let mut exited_for_app = 0usize;
         let mut still_alive_after = 0usize;
         let mut denied = false;
 
         for &pid in &app.pids {
+            if game_pids.contains(&pid) {
+                continue;
+            }
             if !is_pid_alive(pid) {
                 exited_for_app += 1;
                 continue;
@@ -504,7 +909,7 @@ pub fn enter_game_mode(targets: &[GameAppItem], opts: GameModeOptions) -> EnterG
         }
 
         closed_procs += exited_for_app;
-        if exited_for_app > 0 && still_alive_after == 0 {
+        if exited_for_app > 0 {
             closed_apps += 1;
             session.freed_ram_mb += app.ram_mb;
             session.freed_vram_mb += app.vram_mb;
@@ -516,42 +921,100 @@ pub fn enter_game_mode(targets: &[GameAppItem], opts: GameModeOptions) -> EnterG
                 ram_mb: app.ram_mb,
                 vram_mb: app.vram_mb,
             });
-            logs.push(format!(
-                "[已关闭] {}（{} 进程 · 释放约 {:.0} MB 内存 / {:.0} MB 显存）",
-                app.display_name, exited_for_app, app.ram_mb, app.vram_mb
-            ));
-        } else if exited_for_app > 0 {
-            closed_apps += 1;
-            session.freed_ram_mb += app.ram_mb;
-            session.freed_vram_mb += app.vram_mb;
-            session.suspended_apps.push(SuspendedApp {
-                key: app.key.clone(),
-                display_name: app.display_name.clone(),
-                primary_exe: app.primary_exe.clone(),
-                exe_path: app.exe_path.clone(),
-                ram_mb: app.ram_mb,
-                vram_mb: app.vram_mb,
-            });
-            logs.push(format!(
-                "[部分关闭] {}（已结束 {}/{} 进程{}）",
-                app.display_name,
-                exited_for_app,
-                app.pids.len(),
-                if denied { "，部分进程需管理员权限" } else { "" }
-            ));
+            if still_alive_after == 0 {
+                logs.push(format!(
+                    "[已关闭] {}（{} 进程 · 约释放 {:.0} MB 内存 / {:.0} MB 显存）",
+                    app.display_name, exited_for_app, app.ram_mb, app.vram_mb
+                ));
+            } else {
+                logs.push(format!(
+                    "[部分关闭] {}（结束 {}/{} 进程{}）",
+                    app.display_name,
+                    exited_for_app,
+                    app.pids.len(),
+                    if denied { "，部分需管理员权限" } else { "" }
+                ));
+            }
         } else {
             failed_apps += 1;
             logs.push(format!(
                 "[失败] 无法关闭 {}（{}）",
                 app.display_name,
-                if denied { "权限不足，请以管理员身份重启后重试" } else { "进程受保护或未响应" }
+                if denied { "权限不足" } else { "进程受保护" }
             ));
         }
     }
 
+    // 3. Tier 2: Throttle remaining non-protected background apps to E-Core (EcoQoS + Idle) + one-shot trim
+    if opts.throttle_background {
+        let mut throttled_apps = 0usize;
+        let mut trimmed_count = 0usize;
+        for app in all_running {
+            if app.protected || close_keys.contains(app.key.as_str()) || game_key_ref == Some(app.key.as_str()) {
+                continue;
+            }
+            let mut app_throttled = false;
+            let should_trim_app = opts.trim_bg_on_enter && app.ram_mb >= 80.0;
+            for &pid in &app.pids {
+                if game_pids.contains(&pid) || !is_pid_alive(pid) {
+                    continue;
+                }
+                if let Ok(Some(saved)) = adjust_process_scheduling(pid, &app.primary_exe, false, should_trim_app) {
+                    session.throttled_procs.push(saved);
+                    app_throttled = true;
+                    if should_trim_app {
+                        trimmed_count += 1;
+                    }
+                }
+            }
+            if app_throttled {
+                throttled_apps += 1;
+            }
+        }
+        session.trimmed_bg_procs = trimmed_count;
+        if throttled_apps > 0 {
+            logs.push(format!(
+                "[能效核压制] 已将 {throttled_apps} 个其余后台应用（{} 进程）压至 E-Core 并腾空性能核{}",
+                session.throttled_procs.len(),
+                if trimmed_count > 0 { format!("，一次性整理 {trimmed_count} 个后台冷内存") } else { String::new() }
+            ));
+        }
+    }
+
+    // 4. Tier 3: Boost detected game main processes (High priority + disable EcoQoS; silently skip anti-cheat PPL)
+    if opts.boost_game_process {
+        if let Some(game) = detected_game {
+            let mut ac_skipped = false;
+            for &pid in &game.pids {
+                match adjust_process_scheduling(pid, &game.primary_exe, true, false) {
+                    Ok(Some(saved)) => session.boosted_procs.push(saved),
+                    Ok(None) => {}
+                    Err(code) if code == ERROR_ACCESS_DENIED as i32 => {
+                        ac_skipped = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !session.boosted_procs.is_empty() {
+                logs.push(format!(
+                    "[游戏提优] 已将《{}》{} 个进程设为高优先级并解除 EcoQoS 节流（独占 P-Core）",
+                    game.display_name,
+                    session.boosted_procs.len()
+                ));
+            } else if ac_skipped {
+                logs.push(format!(
+                    "[保护跳过] 《{}》受反作弊内核保护，已跳过优先级改动以防冲突。",
+                    game.display_name
+                ));
+            }
+        }
+    }
+
     logs.push(format!(
-        "[完成] 游戏模式已开启：关闭 {closed_apps} 个应用（{closed_procs} 进程），预计释放约 {:.0} MB 内存 / {:.0} MB 显存。",
-        session.freed_ram_mb, session.freed_vram_mb
+        "[完成] 游戏模式已开启：关闭 {closed_apps} 应用({closed_procs}进程) · 释放约 {:.0}MB 内存 / {:.0}MB 显存 · 压制 {} 后台进程。",
+        session.freed_ram_mb,
+        session.freed_vram_mb,
+        session.throttled_procs.len()
     ));
 
     EnterGameResult {
@@ -562,9 +1025,25 @@ pub fn enter_game_mode(targets: &[GameAppItem], opts: GameModeOptions) -> EnterG
 }
 
 pub fn exit_game_mode(session: GameSession, restore_apps: bool) -> ExitGameResult {
+    if win::elevated() {
+        let _ = crate::guard_acl::enable_process_privilege("SeDebugPrivilege");
+    }
     let mut logs = Vec::new();
+
+    // 1. Restore all boosted game procs & E-Core throttled background procs
+    let restored_boosted = restore_saved_processes(&session.boosted_procs);
+    let restored_throttled = restore_saved_processes(&session.throttled_procs);
+    let restored_procs = restored_boosted + restored_throttled;
+    if restored_procs > 0 {
+        logs.push(format!(
+            "[调度还原] 已精准还原 {restored_procs} 个进程的原始优先级与 EcoQoS 状态。"
+        ));
+    }
+
+    // 2. Restore original power plan if changed
     restore_power_plan_if_needed(session.previous_power_guid.as_deref(), &mut logs);
 
+    // 3. Re-launch previously closed applications
     let mut restored_apps = 0usize;
     let mut skipped_running = 0usize;
     let mut failed_apps = 0usize;
@@ -604,10 +1083,14 @@ pub fn exit_game_mode(session: GameSession, restore_apps: bool) -> ExitGameResul
     }
 
     logs.push(format!(
-        "[完成] 已退出游戏模式：重新打开 {restored_apps} 个应用 · 已在运行跳过 {skipped_running} 个 · 失败 {failed_apps} 个。"
+        "[完成] 已退出游戏模式：重开 {restored_apps} 应用 · 跳过已运行 {skipped_running} · 还原调度 {restored_procs} 进程 · 失败 {failed_apps}。"
     ));
 
-    ExitGameResult { logs }
+    ExitGameResult {
+        restored_apps,
+        restored_procs,
+        logs,
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +1121,18 @@ mod tests {
     }
 
     #[test]
+    fn non_game_fullscreen_filter_protects_browsers_ides_and_anticheat() {
+        assert!(is_non_game_fullscreen_app("chrome.exe"));
+        assert!(is_non_game_fullscreen_app("Antigravity.exe"));
+        assert!(is_non_game_fullscreen_app("PotPlayerMini64.exe"));
+        assert!(is_game_protected("GHelper.exe"));
+        assert!(is_game_protected("EasyAntiCheat_EOS.exe"));
+        assert!(is_game_protected("SGuard64.exe"));
+        assert!(!is_non_game_fullscreen_app("YuanShen.exe"));
+        assert!(!is_non_game_fullscreen_app("Cyberpunk2077.exe"));
+    }
+
+    #[test]
     fn select_heavy_skips_protected_hardware_and_proxy_apps() {
         let mut items = vec![
             GameAppItem {
@@ -645,7 +1140,6 @@ mod tests {
                 display_name: "Chrome".into(),
                 primary_exe: "chrome.exe".into(),
                 exe_path: String::new(),
-                window_title: String::new(),
                 pids: vec![1],
                 ram_mb: 1800.0,
                 vram_mb: 120.0,
@@ -657,7 +1151,6 @@ mod tests {
                 display_name: "GHelper".into(),
                 primary_exe: "GHelper.exe".into(),
                 exe_path: String::new(),
-                window_title: String::new(),
                 pids: vec![2],
                 ram_mb: 260.0,
                 vram_mb: 10.0,
@@ -669,7 +1162,6 @@ mod tests {
                 display_name: "Clash Verge".into(),
                 primary_exe: "clash-verge.exe".into(),
                 exe_path: String::new(),
-                window_title: String::new(),
                 pids: vec![3],
                 ram_mb: 220.0,
                 vram_mb: 50.0,
@@ -681,7 +1173,6 @@ mod tests {
                 display_name: "Tiny".into(),
                 primary_exe: "tiny.exe".into(),
                 exe_path: String::new(),
-                window_title: String::new(),
                 pids: vec![4],
                 ram_mb: 25.0,
                 vram_mb: 2.0,

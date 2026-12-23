@@ -3,7 +3,14 @@ use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::*, HiDpi::AdjustWindowRectExForDpi, WindowsAndMessaging::*},
 };
-use crate::{config::App, draw::{Rect, scale}, eco::{self, Candidate}, pages::Model, win::{self, wide}};
+use crate::{
+    config::{App, GameRule},
+    draw::{Rect, scale},
+    eco::{self, Candidate},
+    game_tune,
+    pages::Model,
+    win::{self, wide},
+};
 
 const CLASS: &str = "JiahaoToolboxRustDialog";
 const SEARCH: u16 = 201;
@@ -299,4 +306,651 @@ pub fn pick(owner: HWND, dpi: u32, items: Vec<Candidate>, existing: &[App]) -> V
 
 pub fn details(owner: HWND, dpi: u32, model: &Model, index: usize) -> Result {
     modal(owner, dpi, Vec::new(), Vec::new(), Some((model, index))).result
+}
+
+// ========================
+// Game List Manager Dialog
+// ========================
+
+const GAME_MGR_CLASS: &str = "JiahaoToolboxGameListDlg";
+const GM_LIST: u16 = 301;
+const GM_ADD_FILE: u16 = 302;
+const GM_SCAN: u16 = 303;
+const GM_REMOVE: u16 = 304;
+const GM_SAVE: u16 = 305;
+
+struct GameMgrState {
+    window: HWND,
+    list: HWND,
+    lbl_hint: HWND,
+    font: HFONT,
+    dpi: u32,
+    rules: Vec<GameRule>,
+    loading: bool,
+    saved: bool,
+    done: bool,
+}
+
+impl GameMgrState {
+    fn child(&self, class: &str, label: &str, style: u32, ex: u32, rect: Rect, id: u16) -> HWND {
+        let Rect(x, y, w, h) = rect;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                ex,
+                wide(class).as_ptr(),
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                scale(self.dpi, x),
+                scale(self.dpi, y),
+                scale(self.dpi, w),
+                scale(self.dpi, h),
+                self.window,
+                id as usize as HMENU,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            SendMessageW(hwnd, WM_SETFONT, self.font as usize, 0);
+            hwnd
+        }
+    }
+
+    fn reload_list(&mut self) {
+        self.loading = true;
+        unsafe {
+            SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
+            for (row, rule) in self.rules.iter().enumerate() {
+                let status = if rule.enabled { "已启用自动检测" } else { "已暂停" };
+                let dir = if rule.install_dir.is_empty() { "（按主程序名匹配）" } else { rule.install_dir.as_str() };
+                for (col, text) in [rule.display_name.as_str(), rule.primary_exe.as_str(), status, dir]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut buf = wide(text);
+                    let item = LVITEMW {
+                        mask: LVIF_TEXT,
+                        iItem: row as i32,
+                        iSubItem: col as i32,
+                        pszText: buf.as_mut_ptr(),
+                        ..zeroed()
+                    };
+                    if col == 0 {
+                        SendMessageW(self.list, LVM_INSERTITEMW, 0, (&item as *const LVITEMW) as LPARAM);
+                    } else {
+                        SendMessageW(self.list, LVM_SETITEMTEXTW, row, (&item as *const LVITEMW) as LPARAM);
+                    }
+                }
+                let state = LVITEMW {
+                    stateMask: LVIS_STATEIMAGEMASK,
+                    state: if rule.enabled { 2 << 12 } else { 1 << 12 },
+                    ..zeroed()
+                };
+                SendMessageW(self.list, LVM_SETITEMSTATE, row, (&state as *const LVITEMW) as LPARAM);
+            }
+            let msg = format!("已登记 {} 个游戏（勾选启用自动感知；也可留空仅靠全屏3D高显存自动探测）", self.rules.len());
+            SetWindowTextW(self.lbl_hint, wide(msg).as_ptr());
+        }
+        self.loading = false;
+    }
+
+    fn add_rule_dedup(&mut self, rule: GameRule) -> bool {
+        let dup = self.rules.iter().any(|r| {
+            if !r.install_dir.is_empty() && !rule.install_dir.is_empty() {
+                eco::same_install_scope(&r.install_dir, &rule.install_dir)
+                    && r.primary_exe.eq_ignore_ascii_case(&rule.primary_exe)
+            } else {
+                r.primary_exe.eq_ignore_ascii_case(&rule.primary_exe)
+            }
+        });
+        if dup {
+            false
+        } else {
+            self.rules.push(rule);
+            true
+        }
+    }
+
+    fn setup(&mut self, width: i32, height: i32) {
+        self.font = unsafe {
+            CreateFontW(-scale(self.dpi, 12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Microsoft YaHei UI").as_ptr())
+        };
+        self.child(
+            "STATIC",
+            "登记你常玩的游戏：启动以下已勾选游戏后，工具箱将自动开启游戏模式并在退出游戏时自动还原。",
+            0,
+            0,
+            Rect(14, 12, width - 28, 22),
+            0,
+        );
+        self.child("BUTTON", "+ 选择游戏程序 (.exe)", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(14, 38, 160, 28), GM_ADD_FILE);
+        self.child("BUTTON", "自动扫描 Steam/常见游戏", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(182, 38, 178, 28), GM_SCAN);
+        self.child("BUTTON", "移除选中", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(368, 38, 86, 28), GM_REMOVE);
+
+        self.list = self.child(
+            "SysListView32",
+            "",
+            WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            WS_EX_CLIENTEDGE,
+            Rect(14, 74, width - 28, height - 150),
+            GM_LIST,
+        );
+        let styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES;
+        unsafe { SendMessageW(self.list, LVM_SETEXTENDEDLISTVIEWSTYLE, styles as usize, styles as LPARAM) };
+        for (i, &(title, col_w)) in [("游戏名称", 168), ("主程序", 162), ("状态", 96), ("安装目录", 250)].iter().enumerate() {
+            let mut label = wide(title);
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH,
+                cx: scale(self.dpi, col_w),
+                pszText: label.as_mut_ptr(),
+                ..unsafe { zeroed() }
+            };
+            unsafe { SendMessageW(self.list, LVM_INSERTCOLUMNW, i, (&column as *const LVCOLUMNW) as LPARAM) };
+        }
+
+        self.lbl_hint = self.child("STATIC", "", 0, 0, Rect(14, height - 68, width - 28, 20), 0);
+        self.child("BUTTON", "保存并关闭", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 0, Rect(width - 218, height - 40, 110, 28), GM_SAVE);
+        self.child("BUTTON", "取消", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(width - 98, height - 40, 84, 28), IDCANCEL as u16);
+        self.reload_list();
+    }
+}
+
+unsafe extern "system" fn game_mgr_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if message == WM_NCCREATE {
+            let data = (*(lparam as *const CREATESTRUCTW)).lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<GameMgrState>;
+        if !ptr.is_null() && let Ok(mut state) = (&*ptr).try_borrow_mut() {
+            match message {
+                WM_CLOSE => {
+                    state.done = true;
+                    return 0;
+                }
+                WM_COMMAND => {
+                    match wparam as u16 {
+                        GM_ADD_FILE => {
+                            if let Ok(Some(path)) = win::choose_executable(hwnd) {
+                                let p_str = path.to_string_lossy().into_owned();
+                                let exe = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+                                let dir = eco::derive_root(&p_str);
+                                let name = win::friendly_name(&p_str, &exe);
+                                if !exe.is_empty() && state.add_rule_dedup(GameRule::new(name, exe, dir)) {
+                                    state.reload_list();
+                                } else {
+                                    win::message(hwnd, "该游戏已在列表中或程序路径无效。", MB_OK | MB_ICONINFORMATION);
+                                }
+                            }
+                        }
+                        GM_SCAN => {
+                            let found = game_tune::scan_installed_games();
+                            let mut added = 0usize;
+                            for r in found {
+                                if state.add_rule_dedup(r) {
+                                    added += 1;
+                                }
+                            }
+                            state.reload_list();
+                            win::message(
+                                hwnd,
+                                &format!("扫描完成：新增 {added} 个常见平台已安装游戏（可取消勾选不需要自动加速的条目）。"),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                        GM_REMOVE => {
+                            let sel = SendMessageW(state.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
+                            if sel >= 0 && (sel as usize) < state.rules.len() {
+                                state.rules.remove(sel as usize);
+                                state.reload_list();
+                            }
+                        }
+                        GM_SAVE => {
+                            state.saved = true;
+                            state.done = true;
+                        }
+                        id if id == IDCANCEL as u16 => {
+                            state.done = true;
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                WM_NOTIFY if !state.loading
+                    && wparam == GM_LIST as usize
+                    && (*(lparam as *const NMHDR)).code == LVN_ITEMCHANGED =>
+                {
+                    let change = &*(lparam as *const NMLISTVIEW);
+                    let mask = change.uNewState & LVIS_STATEIMAGEMASK;
+                    if (change.uNewState ^ change.uOldState) & LVIS_STATEIMAGEMASK != 0 && mask != 0 {
+                        let idx = change.iItem as usize;
+                        if let Some(rule) = state.rules.get_mut(idx) {
+                            rule.enabled = mask == 2 << 12;
+                            let mut txt = wide(if rule.enabled { "已启用自动检测" } else { "已暂停" });
+                            let item = LVITEMW {
+                                mask: LVIF_TEXT,
+                                iItem: idx as i32,
+                                iSubItem: 2,
+                                pszText: txt.as_mut_ptr(),
+                                ..zeroed()
+                            };
+                            SendMessageW(state.list, LVM_SETITEMTEXTW, idx, (&item as *const LVITEMW) as LPARAM);
+                        }
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+pub fn manage_games(owner: HWND, dpi: u32, existing: &[GameRule]) -> Option<Vec<GameRule>> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
+    let cell = RefCell::new(GameMgrState {
+        window: null_mut(),
+        list: null_mut(),
+        lbl_hint: null_mut(),
+        font: null_mut(),
+        dpi,
+        rules: existing.to_vec(),
+        loading: false,
+        saved: false,
+        done: false,
+    });
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let class = wide(GAME_MGR_CLASS);
+        let cls = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            hInstance: module,
+            lpfnWndProc: Some(game_mgr_proc),
+            lpszClassName: class.as_ptr(),
+            hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..zeroed()
+        };
+        RegisterClassExW(&cls);
+        let (width, height) = (720, 480);
+        let style = WS_CAPTION | WS_SYSMENU;
+        let ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+        let mut rect = RECT { left: 0, top: 0, right: scale(dpi, width), bottom: scale(dpi, height) };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, ex, dpi);
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let mut parent = RECT::default();
+        GetWindowRect(owner, &mut parent);
+        let x = parent.left + (parent.right - parent.left - w) / 2;
+        let y = parent.top + (parent.bottom - parent.top - h) / 2;
+        let hwnd = CreateWindowExW(
+            ex,
+            class.as_ptr(),
+            wide("管理自动检测的游戏列表").as_ptr(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            null_mut(),
+            module,
+            (&cell as *const RefCell<GameMgrState>).cast(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        {
+            let mut st = cell.borrow_mut();
+            st.window = hwnd;
+            st.setup(width, height);
+        }
+        EnableWindow(owner, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(cell.borrow().list);
+        let mut msg: MSG = zeroed();
+        while !cell.borrow().done {
+            let status = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if status <= 0 {
+                if status == 0 {
+                    PostQuitMessage(msg.wParam as i32);
+                }
+                break;
+            }
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        EnableWindow(owner, 1);
+        SetActiveWindow(owner);
+        DestroyWindow(hwnd);
+        DeleteObject(cell.borrow().font);
+    }
+    let state = cell.into_inner();
+    state.saved.then_some(state.rules)
+}
+
+// ========================
+// System Game Tune Dialog (MMCSS / Network / Responsiveness)
+// ========================
+
+const TUNE_CLASS: &str = "JiahaoToolboxSystemTuneDlg";
+const TN_LIST: u16 = 401;
+const TN_APPLY: u16 = 402;
+const TN_RESTORE: u16 = 403;
+const TN_REFRESH: u16 = 404;
+
+pub struct SystemTuneDialogOutcome {
+    pub request_elevate: bool,
+    pub logs: Vec<String>,
+}
+
+struct TuneState {
+    window: HWND,
+    list: HWND,
+    lbl_summary: HWND,
+    font: HFONT,
+    dpi: u32,
+    admin: bool,
+    request_elevate: bool,
+    logs: Vec<String>,
+    done: bool,
+}
+
+impl TuneState {
+    fn child(&self, class: &str, label: &str, style: u32, ex: u32, rect: Rect, id: u16) -> HWND {
+        let Rect(x, y, w, h) = rect;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                ex,
+                wide(class).as_ptr(),
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                scale(self.dpi, x),
+                scale(self.dpi, y),
+                scale(self.dpi, w),
+                scale(self.dpi, h),
+                self.window,
+                id as usize as HMENU,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            SendMessageW(hwnd, WM_SETFONT, self.font as usize, 0);
+            hwnd
+        }
+    }
+
+    fn reload(&self) {
+        let st = game_tune::read_system_tune_status();
+        let summary = format!(
+            "当前状态：{}  |  权限：{}",
+            if st.optimized { "已应用游戏底层调度优化" } else { "Windows 出厂默认（可优化提升稳帧）" },
+            if self.admin { "管理员模式（可直接修改）" } else { "普通模式（修改将引导管理员重启）" }
+        );
+        unsafe {
+            SetWindowTextW(self.lbl_summary, wide(summary).as_ptr());
+            SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
+        }
+
+        let net_cur = match st.network_throttling {
+            Some(0xFFFF_FFFF) => "已解除限流 (0xFFFFFFFF)".to_owned(),
+            Some(v) => format!("{v} (系统默认限流)"),
+            None => "未配置 (默认 10)".to_owned(),
+        };
+        let rows = [
+            (
+                "MMCSS Games 线程优先级",
+                st.cpu_priority.map_or("未知".into(), |v| v.to_string()),
+                "6（出厂默认 2）",
+                "提升游戏多媒体调度优先级，改善 1% Low",
+            ),
+            (
+                "MMCSS Games 调度类别",
+                st.scheduling_category.clone(),
+                "High（出厂 Medium）",
+                "让游戏核心线程获得更高调度权重",
+            ),
+            (
+                "MMCSS Games 磁盘 I/O",
+                st.sfio_priority.clone(),
+                "High（出厂 Normal）",
+                "优先调度游戏流式加载与贴图读取 I/O",
+            ),
+            (
+                "MMCSS Games GPU 优先级",
+                st.gpu_priority.map_or("未知".into(), |v| v.to_string()),
+                "8（最高游戏档）",
+                "保证前台游戏 GPU 调度优先级",
+            ),
+            (
+                "后台 CPU 预留比例",
+                st.system_responsiveness.map_or("未知".into(), |v| format!("{v}%")),
+                "10%（出厂 20%）",
+                "压缩后台保留带宽，不设 0% 以免音频爆音",
+            ),
+            (
+                "非多媒体网络限流",
+                net_cur,
+                "已解除 (0xFFFFFFFF)",
+                "降低网游/FPS 后台网卡中断限流抖动",
+            ),
+            (
+                "Windows 原生游戏模式",
+                if st.win_game_mode == Some(1) { "已开启 (1)".into() } else { "未开启".into() },
+                "已开启 (1)",
+                "系统级游戏帧调度配合（只读/同步保障）",
+            ),
+            (
+                "HAGS GPU 硬件调度 / GameDVR",
+                format!(
+                    "HAGS={} · DVR={}",
+                    if st.hags_mode == Some(2) { "开" } else { "关" },
+                    if st.game_dvr == Some(0) { "关" } else { "开" }
+                ),
+                "HAGS=开 · DVR=关",
+                "系统显卡调度与后台录屏体检状态",
+            ),
+        ];
+
+        unsafe {
+            for (row, (name, cur, rec, desc)) in rows.iter().enumerate() {
+                for (col, text) in [*name, cur.as_str(), *rec, *desc].into_iter().enumerate() {
+                    let mut buf = wide(text);
+                    let item = LVITEMW {
+                        mask: LVIF_TEXT,
+                        iItem: row as i32,
+                        iSubItem: col as i32,
+                        pszText: buf.as_mut_ptr(),
+                        ..zeroed()
+                    };
+                    if col == 0 {
+                        SendMessageW(self.list, LVM_INSERTITEMW, 0, (&item as *const LVITEMW) as LPARAM);
+                    } else {
+                        SendMessageW(self.list, LVM_SETITEMTEXTW, row, (&item as *const LVITEMW) as LPARAM);
+                    }
+                }
+            }
+        }
+    }
+
+    fn setup(&mut self, width: i32, height: i32) {
+        self.font = unsafe {
+            CreateFontW(-scale(self.dpi, 12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Microsoft YaHei UI").as_ptr())
+        };
+        self.lbl_summary = self.child("STATIC", "", 0, 0, Rect(14, 12, width - 28, 22), 0);
+        self.list = self.child(
+            "SysListView32",
+            "",
+            WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            WS_EX_CLIENTEDGE,
+            Rect(14, 40, width - 28, height - 116),
+            TN_LIST,
+        );
+        let styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES;
+        unsafe { SendMessageW(self.list, LVM_SETEXTENDEDLISTVIEWSTYLE, styles as usize, styles as LPARAM) };
+        for (i, &(title, col_w)) in [("系统调优项", 174), ("当前系统值", 142), ("游戏推荐值", 136), ("作用说明", 232)].iter().enumerate() {
+            let mut label = wide(title);
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH,
+                cx: scale(self.dpi, col_w),
+                pszText: label.as_mut_ptr(),
+                ..unsafe { zeroed() }
+            };
+            unsafe { SendMessageW(self.list, LVM_INSERTCOLUMNW, i, (&column as *const LVCOLUMNW) as LPARAM) };
+        }
+        self.child(
+            "STATIC",
+            "安全承诺：全部调优均为 Windows 标准注册表参数，绝不破坏反作弊、不抢占 GHelper 电源控制，支持随时一键恢复默认。",
+            0,
+            0,
+            Rect(14, height - 68, width - 28, 20),
+            0,
+        );
+        self.child("BUTTON", "一键应用底层调优", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 0, Rect(14, height - 40, 148, 28), TN_APPLY);
+        self.child("BUTTON", "一键恢复出厂默认", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(170, height - 40, 148, 28), TN_RESTORE);
+        self.child("BUTTON", "刷新检测", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(326, height - 40, 86, 28), TN_REFRESH);
+        self.child("BUTTON", "关闭", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(width - 98, height - 40, 84, 28), IDCANCEL as u16);
+        self.reload();
+    }
+}
+
+unsafe extern "system" fn tune_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if message == WM_NCCREATE {
+            let data = (*(lparam as *const CREATESTRUCTW)).lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TuneState>;
+        if !ptr.is_null() && let Ok(mut state) = (&*ptr).try_borrow_mut() {
+            match message {
+                WM_CLOSE => {
+                    state.done = true;
+                    return 0;
+                }
+                WM_COMMAND => {
+                    match wparam as u16 {
+                        TN_APPLY | TN_RESTORE => {
+                            let is_apply = (wparam as u16) == TN_APPLY;
+                            if !state.admin {
+                                let label = if is_apply { "应用系统底层游戏调优" } else { "恢复系统默认调度参数" };
+                                if win::message(
+                                    hwnd,
+                                    &format!("执行「{label}」需要管理员权限。\n\n是否立即以管理员身份重启「嘉豪工具箱」并回到「游戏模式」页面？"),
+                                    MB_YESNO | MB_ICONINFORMATION,
+                                ) == IDYES
+                                {
+                                    state.request_elevate = true;
+                                    state.done = true;
+                                }
+                                return 0;
+                            }
+                            let res = if is_apply {
+                                game_tune::apply_system_game_tune()
+                            } else {
+                                game_tune::restore_system_game_tune_defaults()
+                            };
+                            state.logs.extend(res.logs);
+                            state.reload();
+                            win::message(
+                                hwnd,
+                                &res.message,
+                                MB_OK | if res.success { MB_ICONINFORMATION } else { MB_ICONWARNING },
+                            );
+                        }
+                        TN_REFRESH => state.reload(),
+                        id if id == IDCANCEL as u16 => state.done = true,
+                        _ => {}
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+pub fn system_tune(owner: HWND, dpi: u32, admin: bool) -> SystemTuneDialogOutcome {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
+    let cell = RefCell::new(TuneState {
+        window: null_mut(),
+        list: null_mut(),
+        lbl_summary: null_mut(),
+        font: null_mut(),
+        dpi,
+        admin,
+        request_elevate: false,
+        logs: Vec::new(),
+        done: false,
+    });
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let class = wide(TUNE_CLASS);
+        let cls = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            hInstance: module,
+            lpfnWndProc: Some(tune_proc),
+            lpszClassName: class.as_ptr(),
+            hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..zeroed()
+        };
+        RegisterClassExW(&cls);
+        let (width, height) = (720, 410);
+        let style = WS_CAPTION | WS_SYSMENU;
+        let ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+        let mut rect = RECT { left: 0, top: 0, right: scale(dpi, width), bottom: scale(dpi, height) };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, ex, dpi);
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let mut parent = RECT::default();
+        GetWindowRect(owner, &mut parent);
+        let x = parent.left + (parent.right - parent.left - w) / 2;
+        let y = parent.top + (parent.bottom - parent.top - h) / 2;
+        let hwnd = CreateWindowExW(
+            ex,
+            class.as_ptr(),
+            wide("系统底层游戏调优与体检（MMCSS / 网络 / 调度）").as_ptr(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            null_mut(),
+            module,
+            (&cell as *const RefCell<TuneState>).cast(),
+        );
+        if hwnd.is_null() {
+            return SystemTuneDialogOutcome { request_elevate: false, logs: Vec::new() };
+        }
+        {
+            let mut st = cell.borrow_mut();
+            st.window = hwnd;
+            st.setup(width, height);
+        }
+        EnableWindow(owner, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(cell.borrow().list);
+        let mut msg: MSG = zeroed();
+        while !cell.borrow().done {
+            let status = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if status <= 0 {
+                if status == 0 {
+                    PostQuitMessage(msg.wParam as i32);
+                }
+                break;
+            }
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        EnableWindow(owner, 1);
+        SetActiveWindow(owner);
+        DestroyWindow(hwnd);
+        DeleteObject(cell.borrow().font);
+    }
+    let state = cell.into_inner();
+    SystemTuneDialogOutcome {
+        request_elevate: state.request_elevate,
+        logs: state.logs,
+    }
 }
