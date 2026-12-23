@@ -393,15 +393,21 @@ impl GameMgrState {
     }
 
     fn add_rule_dedup(&mut self, rule: GameRule) -> bool {
-        let dup = self.rules.iter().any(|r| {
+        if let Some(existing) = self.rules.iter_mut().find(|r| {
             if !r.install_dir.is_empty() && !rule.install_dir.is_empty() {
                 eco::same_install_scope(&r.install_dir, &rule.install_dir)
-                    && r.primary_exe.eq_ignore_ascii_case(&rule.primary_exe)
             } else {
                 r.primary_exe.eq_ignore_ascii_case(&rule.primary_exe)
             }
-        });
-        if dup {
+        }) {
+            // Upgrade previously saved EAC/BE bootstrapper wrapper entries in-place
+            if !game_tune::is_likely_game_main_exe(&existing.primary_exe)
+                && game_tune::is_likely_game_main_exe(&rule.primary_exe)
+            {
+                existing.display_name = rule.display_name;
+                existing.primary_exe = rule.primary_exe;
+                return true;
+            }
             false
         } else {
             self.rules.push(rule);

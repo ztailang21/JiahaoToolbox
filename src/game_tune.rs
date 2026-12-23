@@ -211,6 +211,7 @@ const IGNORED_EXE_SUBSTRINGS: &[&str] = &[
     "battleye",
     "beservice",
     "beclient",
+    "start_protected_game",
     "cef",
     "webhelper",
     "subprocess",
@@ -226,8 +227,19 @@ const IGNORED_EXE_SUBSTRINGS: &[&str] = &[
     "tool",
     "repair",
     "patcher",
+    "winmtr",
     "7za",
     "7z",
+];
+
+const IGNORED_EXE_SUFFIXES: &[&str] = &[
+    "_eac",
+    "-eac",
+    "_eac_eos",
+    "_be",
+    "-be",
+    "_battleye",
+    "_zk",
 ];
 
 pub fn is_likely_game_main_exe(file_name: &str) -> bool {
@@ -239,7 +251,17 @@ pub fn is_likely_game_main_exe(file_name: &str) -> bool {
     if stem.len() < 2 {
         return false;
     }
-    !IGNORED_EXE_SUBSTRINGS.iter().any(|bad| stem.contains(bad))
+    if IGNORED_EXE_SUBSTRINGS.iter().any(|bad| stem.contains(bad)) {
+        return false;
+    }
+    !IGNORED_EXE_SUFFIXES.iter().any(|suf| stem.ends_with(suf))
+}
+
+fn alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 pub fn parse_steam_library_paths(vdf_content: &str) -> Vec<PathBuf> {
@@ -257,8 +279,91 @@ pub fn parse_steam_library_paths(vdf_content: &str) -> Vec<PathBuf> {
     libs
 }
 
-fn find_largest_game_exe(dir: &Path, depth: usize) -> Option<(PathBuf, u64)> {
+pub fn parse_steam_appmanifest(acf_content: &str) -> Option<(String, String)> {
+    let mut name = None;
+    let mut installdir = None;
+    for line in acf_content.lines() {
+        let parts: Vec<&str> = line.trim().split('"').collect();
+        if parts.len() >= 4 {
+            if parts[1].eq_ignore_ascii_case("name") && !parts[3].is_empty() {
+                name = Some(parts[3].to_owned());
+            } else if parts[1].eq_ignore_ascii_case("installdir") && !parts[3].is_empty() {
+                installdir = Some(parts[3].to_owned());
+            }
+        }
+    }
+    Some((installdir?, name?))
+}
+
+fn collect_steam_manifest_names(common_dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(steamapps) = common_dir.parent() else { return map; };
+    let Ok(entries) = fs::read_dir(steamapps) else { return map; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { continue; };
+        let lower = fname.to_ascii_lowercase();
+        if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path)
+            && let Some((installdir, name)) = parse_steam_appmanifest(&content)
+        {
+            map.insert(installdir.to_lowercase(), name);
+        }
+    }
+    map
+}
+
+fn score_game_exe(path: &Path, size: u64, rel_depth: usize, folder_key: &str, has_unity_dll: bool) -> u64 {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let stem_key = alnum_lower(stem);
+    let stem_lower = stem.to_ascii_lowercase();
+    let path_lower = path.to_string_lossy().to_ascii_lowercase();
+
+    // Strong size score (8 pts/KB) so massive engine binaries (e.g. 250MB TslGame.exe)
+    // beat thin wrappers (e.g. 8MB ExecPubg.exe), while still letting Unity stubs win via UnityPlayer.dll
+    let mut score = (size / 128).min(4_000_000);
+
+    // Folder-name match: exact match gets strong bonus, partial substring only acts as a tiebreaker
+    if !folder_key.is_empty() && !stem_key.is_empty() {
+        if stem_key == folder_key {
+            score += 1_500_000;
+        } else if stem_key.contains(folder_key) || (stem_key.len() >= 4 && folder_key.contains(&stem_key)) {
+            score += 200_000;
+        }
+    }
+
+    // Unity root executable sitting beside UnityPlayer.dll
+    if has_unity_dll && rel_depth == 0 {
+        score += 1_500_000;
+    }
+
+    // Unreal Engine Shipping binary
+    if stem_lower.ends_with("-win64-shipping") || stem_lower.ends_with("-win32-shipping") {
+        score += 1_500_000;
+    } else if path_lower.contains(r"\binaries\win64\") {
+        score += 400_000;
+    }
+
+    if rel_depth == 0 {
+        score += 50_000;
+    }
+
+    score
+}
+
+fn find_best_game_exe(
+    dir: &Path,
+    max_depth: usize,
+    rel_depth: usize,
+    folder_key: &str,
+) -> Option<(PathBuf, u64)> {
     let entries = fs::read_dir(dir).ok()?;
+    let has_unity_dll = dir.join("UnityPlayer.dll").is_file();
     let mut best: Option<(PathBuf, u64)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -268,14 +373,16 @@ fn find_largest_game_exe(dir: &Path, depth: usize) -> Option<(PathBuf, u64)> {
                 continue;
             }
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            // Skip tiny stub executables (< 256 KB) when looking for actual game binaries
-            if size < 256 * 1024 {
+            // Allow Unity stubs (>= 64 KB) while still skipping tiny non-game shims
+            let min_size = if has_unity_dll { 64 * 1024 } else { 128 * 1024 };
+            if size < min_size {
                 continue;
             }
-            if best.as_ref().is_none_or(|&(_, bsz)| size > bsz) {
-                best = Some((path, size));
+            let score = score_game_exe(&path, size, rel_depth, folder_key, has_unity_dll);
+            if best.as_ref().is_none_or(|&(_, bscore)| score > bscore) {
+                best = Some((path, score));
             }
-        } else if depth > 0 && path.is_dir() {
+        } else if rel_depth < max_depth && path.is_dir() {
             let dir_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -286,18 +393,28 @@ fn find_largest_game_exe(dir: &Path, depth: usize) -> Option<(PathBuf, u64)> {
                 dir_name.as_str(),
                 "_commonredist" | "redist" | "directx" | "movies" | "video" | "audio" | "sound"
                     | "textures" | "assets" | "data" | "content" | "paks" | "logs" | "cache"
-                    | "easyanticheat" | "battleye" | "steamworks shared"
+                    | "easyanticheat" | "battleye" | "steamworks shared" | "thirdparty"
             ) {
                 continue;
             }
-            if let Some(sub) = find_largest_game_exe(&path, depth - 1) {
-                if best.as_ref().is_none_or(|&(_, bsz)| sub.1 > bsz) {
+            if let Some(sub) = find_best_game_exe(&path, max_depth, rel_depth + 1, folder_key) {
+                if best.as_ref().is_none_or(|&(_, bscore)| sub.1 > bscore) {
                     best = Some(sub);
                 }
             }
         }
     }
     best
+}
+
+fn is_generic_pe_desc(desc: &str, exe_name: &str) -> bool {
+    let lower = desc.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.eq_ignore_ascii_case(exe_name.trim_end_matches(".exe")) {
+        return true;
+    }
+    ["bootstrap", "anti-cheat", "anticheat", "unreal", "unity", "launcher", "engine"]
+        .iter()
+        .any(|bad| lower.contains(bad))
 }
 
 pub fn scan_installed_games() -> Vec<GameRule> {
@@ -327,6 +444,7 @@ pub fn scan_installed_games() -> Vec<GameRule> {
             r"WeGameApps\rail_apps",
             r"Riot Games",
             r"Games",
+            r"XboxGames",
             r"Program Files\HoYoPlay\games",
             r"HoYoPlay\games",
         ] {
@@ -346,6 +464,7 @@ pub fn scan_installed_games() -> Vec<GameRule> {
         if !seen_roots.insert(key) || !root.is_dir() {
             continue;
         }
+        let manifest_names = collect_steam_manifest_names(&root);
         let Ok(children) = fs::read_dir(&root) else { continue; };
         for child in children.flatten() {
             let game_dir = child.path();
@@ -362,7 +481,8 @@ pub fn scan_installed_games() -> Vec<GameRule> {
             {
                 continue;
             }
-            let Some((exe_path, _)) = find_largest_game_exe(&game_dir, 3) else {
+            let folder_key = alnum_lower(&folder_name);
+            let Some((exe_path, _)) = find_best_game_exe(&game_dir, 4, 0, &folder_key) else {
                 continue;
             };
             let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
@@ -373,13 +493,15 @@ pub fn scan_installed_games() -> Vec<GameRule> {
             if !seen_games.insert(dedup_key) {
                 continue;
             }
-            let friendly = win::friendly_name(&exe_path.to_string_lossy(), &folder_name);
-            let display = if friendly.eq_ignore_ascii_case(exe_name.trim_end_matches(".exe"))
-                && !folder_name.is_empty()
-            {
-                folder_name
+            let display = if let Some(manifest_name) = manifest_names.get(&folder_name.to_lowercase()) {
+                manifest_name.clone()
             } else {
-                friendly
+                let friendly = win::friendly_name(&exe_path.to_string_lossy(), &folder_name);
+                if is_generic_pe_desc(&friendly, exe_name) && !folder_name.is_empty() {
+                    folder_name
+                } else {
+                    friendly
+                }
             };
             results.push(GameRule::new(display, exe_name.to_owned(), dir_str));
         }
@@ -415,13 +537,42 @@ mod tests {
     }
 
     #[test]
-    fn likely_game_exe_filters_crash_handlers_and_installers() {
+    fn steam_appmanifest_parser_extracts_installdir_and_title() {
+        let acf = r#"
+"AppState"
+{
+    "appid"         "251570"
+    "name"          "7 Days to Die"
+    "installdir"    "7 Days To Die"
+}
+"#;
+        let parsed = parse_steam_appmanifest(acf);
+        assert_eq!(parsed, Some(("7 Days To Die".into(), "7 Days to Die".into())));
+    }
+
+    #[test]
+    fn likely_game_exe_filters_crash_handlers_installers_and_anticheat_wrappers() {
         assert!(is_likely_game_main_exe("Cyberpunk2077.exe"));
+        assert!(is_likely_game_main_exe("7DaysToDie.exe"));
+        assert!(is_likely_game_main_exe("TslGame.exe"));
         assert!(is_likely_game_main_exe("YuanShen.exe"));
         assert!(is_likely_game_main_exe("VALORANT-Win64-Shipping.exe"));
+        assert!(!is_likely_game_main_exe("7DaysToDie_EAC.exe"));
+        assert!(!is_likely_game_main_exe("7dLauncher.exe"));
+        assert!(!is_likely_game_main_exe("TslGame_BE.exe"));
+        assert!(!is_likely_game_main_exe("TslGame_ZK.exe"));
+        assert!(!is_likely_game_main_exe("start_protected_game.exe"));
         assert!(!is_likely_game_main_exe("UnityCrashHandler64.exe"));
         assert!(!is_likely_game_main_exe("unins000.exe"));
         assert!(!is_likely_game_main_exe("EasyAntiCheat_EOS_Setup.exe"));
         assert!(!is_likely_game_main_exe("vc_redist.x64.exe"));
+    }
+
+    #[test]
+    fn live_scan_installed_games_runs_cleanly() {
+        let games = scan_installed_games();
+        for g in &games {
+            eprintln!("SCANNED_GAME: name={:?} exe={:?} dir={:?}", g.display_name, g.primary_exe, g.install_dir);
+        }
     }
 }
