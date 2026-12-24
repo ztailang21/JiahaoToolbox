@@ -1,16 +1,43 @@
 use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
     UI::{Controls::*, HiDpi::AdjustWindowRectExForDpi, WindowsAndMessaging::*},
 };
 use crate::{
     config::{App, GameRule},
     draw::{Rect, scale},
     eco::{self, Candidate},
+    game,
     game_tune,
     pages::Model,
     win::{self, wide},
 };
+
+unsafe fn paint_light_static(wparam: WPARAM) -> LRESULT {
+    unsafe {
+        let hdc = wparam as HDC;
+        SetBkColor(hdc, 0x00FF_FFFF);
+        SetTextColor(hdc, 0x002A_170F); // #0f172a in BGR
+        GetStockObject(WHITE_BRUSH) as LRESULT
+    }
+}
+
+fn apply_explorer_theme(hwnd: HWND) {
+    type FnSetWindowTheme = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+    unsafe {
+        let lib = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if lib.is_null() {
+            return;
+        }
+        if let Some(p) = GetProcAddress(lib, b"SetWindowTheme\0".as_ptr()) {
+            let func: FnSetWindowTheme = std::mem::transmute(p);
+            let _ = func(hwnd, wide("Explorer").as_ptr(), null());
+        }
+        FreeLibrary(lib);
+    }
+}
 
 const CLASS: &str = "JiahaoToolboxRustDialog";
 const SEARCH: u16 = 201;
@@ -151,6 +178,7 @@ impl Dialog {
             WS_EX_CLIENTEDGE,list_rect, LIST);
         let styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES | if self.picker { LVS_EX_CHECKBOXES } else { 0 };
         unsafe { SendMessageW(self.list,LVM_SETEXTENDEDLISTVIEWSTYLE,styles as usize,styles as LPARAM) };
+        apply_explorer_theme(self.list);
         if self.picker {
             self.add_columns(PICKER_COLUMNS);
             self.child("STATIC","启用前预览",0,0,Rect(14,350,width-28,20),0);
@@ -193,6 +221,7 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         let ptr = GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const RefCell<Dialog>;
         if !ptr.is_null() && let Ok(mut state) = (&*ptr).try_borrow_mut() {
             match message {
+                WM_CTLCOLORSTATIC => return paint_light_static(wparam),
                 WM_CLOSE => { state.done = true; return 0; }
                 WM_COMMAND => {
                     let id = wparam as u16;
@@ -318,6 +347,7 @@ const GM_ADD_FILE: u16 = 302;
 const GM_SCAN: u16 = 303;
 const GM_REMOVE: u16 = 304;
 const GM_SAVE: u16 = 305;
+const GM_ADD_RUNNING: u16 = 306;
 
 struct GameMgrState {
     window: HWND,
@@ -327,6 +357,7 @@ struct GameMgrState {
     dpi: u32,
     rules: Vec<GameRule>,
     loading: bool,
+    dirty: bool,
     saved: bool,
     done: bool,
 }
@@ -427,9 +458,10 @@ impl GameMgrState {
             Rect(14, 12, width - 28, 22),
             0,
         );
-        self.child("BUTTON", "+ 选择游戏程序 (.exe)", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(14, 38, 160, 28), GM_ADD_FILE);
-        self.child("BUTTON", "自动扫描 Steam/常见游戏", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(182, 38, 178, 28), GM_SCAN);
-        self.child("BUTTON", "移除选中", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(368, 38, 86, 28), GM_REMOVE);
+        self.child("BUTTON", "+ 选择程序 (.exe)", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(14, 38, 134, 28), GM_ADD_FILE);
+        self.child("BUTTON", "+ 从运行中添加", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(156, 38, 124, 28), GM_ADD_RUNNING);
+        self.child("BUTTON", "自动扫描 Steam/常见游戏", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(288, 38, 174, 28), GM_SCAN);
+        self.child("BUTTON", "移除选中", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, Rect(470, 38, 86, 28), GM_REMOVE);
 
         self.list = self.child(
             "SysListView32",
@@ -439,6 +471,7 @@ impl GameMgrState {
             Rect(14, 74, width - 28, height - 150),
             GM_LIST,
         );
+        apply_explorer_theme(self.list);
         let styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES;
         unsafe { SendMessageW(self.list, LVM_SETEXTENDEDLISTVIEWSTYLE, styles as usize, styles as LPARAM) };
         for (i, &(title, col_w)) in [("游戏名称", 168), ("主程序", 162), ("状态", 96), ("安装目录", 250)].iter().enumerate() {
@@ -468,8 +501,21 @@ unsafe extern "system" fn game_mgr_proc(hwnd: HWND, message: u32, wparam: WPARAM
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<GameMgrState>;
         if !ptr.is_null() && let Ok(mut state) = (&*ptr).try_borrow_mut() {
             match message {
+                WM_CTLCOLORSTATIC => return paint_light_static(wparam),
                 WM_CLOSE => {
-                    state.done = true;
+                    if state.dirty {
+                        match win::message(
+                            hwnd,
+                            "游戏列表有未保存的改动，关闭前是否保存？",
+                            MB_YESNOCANCEL | MB_ICONQUESTION,
+                        ) {
+                            IDYES => { state.saved = true; state.done = true; }
+                            IDNO => { state.done = true; }
+                            _ => {}
+                        }
+                    } else {
+                        state.done = true;
+                    }
                     return 0;
                 }
                 WM_COMMAND => {
@@ -481,9 +527,39 @@ unsafe extern "system" fn game_mgr_proc(hwnd: HWND, message: u32, wparam: WPARAM
                                 let dir = eco::derive_root(&p_str);
                                 let name = win::friendly_name(&p_str, &exe);
                                 if !exe.is_empty() && state.add_rule_dedup(GameRule::new(name, exe, dir)) {
+                                    state.dirty = true;
                                     state.reload_list();
                                 } else {
                                     win::message(hwnd, "该游戏已在列表中或程序路径无效。", MB_OK | MB_ICONINFORMATION);
+                                }
+                            }
+                        }
+                        GM_ADD_RUNNING => {
+                            match eco::scan_running() {
+                                Ok(candidates) => {
+                                    let filtered: Vec<Candidate> = candidates
+                                        .into_iter()
+                                        .filter(|c| !game::is_game_protected(&c.app.primary_exe))
+                                        .collect();
+                                    let existing_as_apps: Vec<App> = state
+                                        .rules
+                                        .iter()
+                                        .map(|r| App::new(r.display_name.clone(), r.primary_exe.clone(), r.install_dir.clone()))
+                                        .collect();
+                                    let picked = pick(hwnd, state.dpi, filtered, &existing_as_apps);
+                                    let mut added = 0usize;
+                                    for app in picked {
+                                        if state.add_rule_dedup(GameRule::new(app.display_name, app.primary_exe, app.install_dir)) {
+                                            added += 1;
+                                        }
+                                    }
+                                    if added > 0 {
+                                        state.dirty = true;
+                                        state.reload_list();
+                                    }
+                                }
+                                Err(err) => {
+                                    win::message(hwnd, &format!("扫描运行中应用失败：{err}"), MB_OK | MB_ICONWARNING);
                                 }
                             }
                         }
@@ -495,10 +571,13 @@ unsafe extern "system" fn game_mgr_proc(hwnd: HWND, message: u32, wparam: WPARAM
                                     added += 1;
                                 }
                             }
+                            if added > 0 {
+                                state.dirty = true;
+                            }
                             state.reload_list();
                             win::message(
                                 hwnd,
-                                &format!("扫描完成：新增 {added} 个常见平台已安装游戏（可取消勾选不需要自动加速的条目）。"),
+                                &format!("扫描完成：新增/更新 {added} 个常见平台已安装游戏（别忘点右下角「保存并关闭」生效）。"),
                                 MB_OK | MB_ICONINFORMATION,
                             );
                         }
@@ -506,15 +585,29 @@ unsafe extern "system" fn game_mgr_proc(hwnd: HWND, message: u32, wparam: WPARAM
                             let sel = SendMessageW(state.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
                             if sel >= 0 && (sel as usize) < state.rules.len() {
                                 state.rules.remove(sel as usize);
+                                state.dirty = true;
                                 state.reload_list();
                             }
                         }
                         GM_SAVE => {
                             state.saved = true;
+                            state.dirty = false;
                             state.done = true;
                         }
                         id if id == IDCANCEL as u16 => {
-                            state.done = true;
+                            if state.dirty {
+                                match win::message(
+                                    hwnd,
+                                    "游戏列表有未保存的改动，是否先保存？",
+                                    MB_YESNOCANCEL | MB_ICONQUESTION,
+                                ) {
+                                    IDYES => { state.saved = true; state.done = true; }
+                                    IDNO => { state.done = true; }
+                                    _ => {}
+                                }
+                            } else {
+                                state.done = true;
+                            }
                         }
                         _ => {}
                     }
@@ -529,8 +622,10 @@ unsafe extern "system" fn game_mgr_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     if (change.uNewState ^ change.uOldState) & LVIS_STATEIMAGEMASK != 0 && mask != 0 {
                         let idx = change.iItem as usize;
                         if let Some(rule) = state.rules.get_mut(idx) {
-                            rule.enabled = mask == 2 << 12;
-                            let mut txt = wide(if rule.enabled { "已启用自动检测" } else { "已暂停" });
+                            let enabled = mask == 2 << 12;
+                            rule.enabled = enabled;
+                            state.dirty = true;
+                            let mut txt = wide(if enabled { "已启用自动检测" } else { "已暂停" });
                             let item = LVITEMW {
                                 mask: LVIF_TEXT,
                                 iItem: idx as i32,
@@ -560,6 +655,7 @@ pub fn manage_games(owner: HWND, dpi: u32, existing: &[GameRule]) -> Option<Vec<
         dpi,
         rules: existing.to_vec(),
         loading: false,
+        dirty: false,
         saved: false,
         done: false,
     });
@@ -792,6 +888,7 @@ impl TuneState {
         );
         let styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES;
         unsafe { SendMessageW(self.list, LVM_SETEXTENDEDLISTVIEWSTYLE, styles as usize, styles as LPARAM) };
+        apply_explorer_theme(self.list);
         for (i, &(title, col_w)) in [("系统调优项", 174), ("当前系统值", 142), ("游戏推荐值", 136), ("作用说明", 232)].iter().enumerate() {
             let mut label = wide(title);
             let column = LVCOLUMNW {
@@ -827,6 +924,7 @@ unsafe extern "system" fn tune_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TuneState>;
         if !ptr.is_null() && let Ok(mut state) = (&*ptr).try_borrow_mut() {
             match message {
+                WM_CTLCOLORSTATIC => return paint_light_static(wparam),
                 WM_CLOSE => {
                     state.done = true;
                     return 0;

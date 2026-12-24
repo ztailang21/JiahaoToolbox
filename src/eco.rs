@@ -109,7 +109,11 @@ pub fn safe_directory(dir: &str) -> bool {
     let path = Path::new(&dir);
     if dir.len() <= 4 || !path.is_absolute() || os_path(&dir)
         || dir.starts_with(r"\\.\")
-        || dir.split('\\').any(|part| matches!(part, "." | ".."))
+        || dir.split('\\').any(|part| {
+            let lower = part.to_ascii_lowercase();
+            matches!(lower.as_str(), "." | ".." | "temp" | "tmp" | "cache" | "caches")
+                || lower.starts_with("scoped_dir")
+        })
         || !path.components().any(|part| matches!(part, std::path::Component::Normal(_)))
     {
         return false;
@@ -123,6 +127,17 @@ pub fn safe_directory(dir: &str) -> bool {
 
 pub fn derive_root(exe: &str) -> String {
     let exe = exe.trim().replace('/', "\\");
+    // Unify MSIX/WindowsApps deep subpaths (e.g. plugins/extension-host) to the package root folder
+    let lower_exe = exe.to_lowercase();
+    if let Some(idx) = lower_exe.find(r"\windowsapps\") {
+        let rest = &exe[idx + r"\windowsapps\".len()..];
+        if let Some(pkg_folder) = rest.split('\\').next().filter(|s| !s.is_empty() && s.contains("__")) {
+            let root = format!("{}{}", &exe[..idx + r"\windowsapps\".len()], pkg_folder);
+            if safe_directory(&root) {
+                return normalize(&root);
+            }
+        }
+    }
     let Some(parent) = Path::new(&exe).parent() else { return String::new(); };
     let Some(leaf) = parent.file_name().and_then(|part| part.to_str()) else { return String::new(); };
     let lower = leaf.to_ascii_lowercase();
@@ -202,21 +217,11 @@ fn open(pid: u32, rights: u32) -> Option<Handle> {
     Handle::new(unsafe { OpenProcess(rights, 0, pid) })
 }
 
-fn image_path(handle: HANDLE) -> String {
-    let mut buffer = vec![0u16; 32768];
-    let mut size = buffer.len() as u32;
-    if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) } == 0 {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&buffer[..size as usize])
-    }
-}
-
 fn eligible(process: &Process) -> bool {
     !protected(&process.exe) && process.creation != 0 && !process.path.is_empty() && !os_path(&process.path)
 }
 
-fn snapshot() -> io::Result<Vec<Process>> {
+fn snapshot(collect_metrics: bool) -> io::Result<Vec<Process>> {
     unsafe {
         let handle = Handle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
             .ok_or_else(io::Error::last_os_error)?;
@@ -225,21 +230,30 @@ fn snapshot() -> io::Result<Vec<Process>> {
         if Process32FirstW(handle.0, &mut entry) == 0 { return Err(io::Error::last_os_error()); }
         let mut result = Vec::new();
         let current = GetCurrentProcessId();
+        let mut path_buf = vec![0u16; 4096];
         loop {
             let pid = entry.th32ProcessID;
             if pid > 4 && pid != current {
+                let exe = win::from_wide(&entry.szExeFile).to_string_lossy().into_owned();
                 let mut process = Process {
                     pid, parent: entry.th32ParentProcessID,
-                    exe: win::from_wide(&entry.szExeFile).to_string_lossy().into_owned(),
+                    exe,
                     ..Process::default()
                 };
-                if let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
-                    process.path = image_path(handle.0);
-                    process.creation = creation(handle.0).unwrap_or_default();
-                    process.priority = GetPriorityClass(handle.0);
-                    if !protected(&process.exe) && !os_path(&process.path) {
-                        process.mb = working_set(handle.0);
-                        process.eco = power(handle.0).map(|state| state.controlled_eco());
+                if !protected(&process.exe)
+                    && let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                {
+                    let mut size = path_buf.len() as u32;
+                    if QueryFullProcessImageNameW(handle.0, 0, path_buf.as_mut_ptr(), &mut size) != 0 {
+                        process.path = String::from_utf16_lossy(&path_buf[..size as usize]);
+                    }
+                    if !process.path.is_empty() && !os_path(&process.path) {
+                        process.creation = creation(handle.0).unwrap_or_default();
+                        if collect_metrics {
+                            process.priority = GetPriorityClass(handle.0);
+                            process.mb = working_set(handle.0);
+                            process.eco = power(handle.0).map(|state| state.controlled_eco());
+                        }
                     }
                 }
                 result.push(process);
@@ -251,6 +265,10 @@ fn snapshot() -> io::Result<Vec<Process>> {
             }
         }
     }
+}
+
+pub fn is_os_or_protected_exe_path(exe: &str, path: &str) -> bool {
+    protected(exe) || os_path(path)
 }
 
 trait PowerState {
@@ -432,10 +450,35 @@ impl Eco {
         self.originals.get(&p.pid).is_some_and(|o| o.process.creation == p.creation && o.live())
     }
 
+    pub fn is_foreground_relevant(&self) -> bool {
+        if self.foreground.is_some() {
+            return true;
+        }
+        let pid = foreground_pid();
+        if pid <= 4 {
+            return false;
+        }
+        self.matches.iter().flatten().any(|m| m.process.pid == pid)
+            || self.originals.contains_key(&pid)
+    }
+
     pub fn refresh(&mut self, config: &Config) -> io::Result<()> {
-        let snapshot = snapshot()?;
+        let snapshot = snapshot(false)?;
         let mut view = config.clone();
         self.matches = match_apps(&mut view, &snapshot, &mut Vec::new());
+        for item in self.matches.iter_mut().flatten() {
+            if let Some(original) = self.originals.get(&item.process.pid) {
+                item.process.eco = power(original.handle.0).map(|value| value.controlled_eco());
+                item.process.priority = unsafe { GetPriorityClass(original.handle.0) };
+                item.process.mb = working_set(original.handle.0);
+            } else if let Some(handle) = open(item.process.pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                && creation(handle.0) == Some(item.process.creation)
+            {
+                item.process.eco = power(handle.0).map(|value| value.controlled_eco());
+                item.process.priority = unsafe { GetPriorityClass(handle.0) };
+                item.process.mb = working_set(handle.0);
+            }
+        }
         self.foreground = foreground(&snapshot, &self.matches, foreground_pid());
         self.originals.retain(|_, original| original.live());
         self.last_trim.retain(|pid, (created, _)| snapshot.iter().any(|p| p.pid == *pid && p.creation == *created));
@@ -443,13 +486,10 @@ impl Eco {
         Ok(())
     }
 
-    pub fn apply(&mut self, config: &mut Config, only: Option<usize>, trim: bool) -> io::Result<Vec<String>> {
-        if win::elevated() {
-            let _ = crate::guard_acl::enable_process_privilege("SeDebugPrivilege");
-        }
-        let snapshot = snapshot()?;
+    pub fn apply(&mut self, config: &mut Config, only: Option<usize>, trim: bool, collect_ui_metrics: bool) -> io::Result<Vec<String>> {
+        let snapshot = snapshot(false)?;
         let mut logs = Vec::new();
-        let matches = match_apps(config, &snapshot, &mut logs);
+        let mut matches = match_apps(config, &snapshot, &mut logs);
         self.foreground = foreground(&snapshot, &matches, foreground_pid());
         self.originals.retain(|_, original| original.live());
         let now = Instant::now();
@@ -461,7 +501,7 @@ impl Eco {
         let is_admin = win::elevated();
         let mut applied = 0;
         let mut trimmed = 0;
-        for (i, (app, processes)) in config.apps.iter().zip(&matches).enumerate() {
+        for (i, (app, processes)) in config.apps.iter().zip(&mut matches).enumerate() {
             let last = self.last_foreground.entry(app.id.clone()).or_insert(now);
             let is_foreground = self.foreground == Some(i);
             if is_foreground { *last = now; }
@@ -475,8 +515,8 @@ impl Eco {
                 continue;
             }
             if !app.enabled || only.is_some_and(|index| index != i) { continue; }
-            for item in processes {
-                let p = &item.process;
+            for item in processes.iter_mut() {
+                let p = &mut item.process;
                 if self.denied_pids.get(&p.pid) == Some(&p.creation) {
                     continue;
                 }
@@ -498,29 +538,37 @@ impl Eco {
                         continue;
                     }
                 }
-                if allow_trim && p.mb.is_some_and(|mb| mb >= config.trim_min_working_set_mb)
+                if allow_trim
                     && self.last_trim.get(&p.pid).is_none_or(|(_, last)| last.elapsed()
                         >= Duration::from_secs(config.trim_cooldown_seconds as u64))
                     && let Some(handle) = open(p.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA)
                     && creation(handle.0) == Some(p.creation)
                 {
-                    self.last_trim.insert(p.pid, (p.creation, now));
-                    if unsafe { SetProcessWorkingSetSize(handle.0, usize::MAX, usize::MAX) } != 0 { trimmed += 1; }
+                    let mb = working_set(handle.0);
+                    p.mb = mb;
+                    if mb.is_some_and(|v| v >= config.trim_min_working_set_mb) {
+                        self.last_trim.insert(p.pid, (p.creation, now));
+                        if unsafe { SetProcessWorkingSetSize(handle.0, usize::MAX, usize::MAX) } != 0 { trimmed += 1; }
+                    }
                 }
             }
         }
         if applied > 0 { logs.push(format!("效率策略已应用到 {applied} 个进程")); }
         if trimmed > 0 { logs.push(format!("后台空闲清理 · {trimmed} 个进程工作集已缩减")); }
         self.matches = matches;
-        for item in self.matches.iter_mut().flatten() {
-            if let Some(original) = self.originals.get(&item.process.pid) {
-                item.process.eco = power(original.handle.0).map(|value| value.controlled_eco());
-                item.process.priority = unsafe { GetPriorityClass(original.handle.0) };
-            } else if let Some(handle) = open(item.process.pid, PROCESS_QUERY_LIMITED_INFORMATION)
-                && creation(handle.0) == Some(item.process.creation)
-            {
-                item.process.eco = power(handle.0).map(|value| value.controlled_eco());
-                item.process.priority = unsafe { GetPriorityClass(handle.0) };
+        if collect_ui_metrics {
+            for item in self.matches.iter_mut().flatten() {
+                if let Some(original) = self.originals.get(&item.process.pid) {
+                    item.process.eco = power(original.handle.0).map(|value| value.controlled_eco());
+                    item.process.priority = unsafe { GetPriorityClass(original.handle.0) };
+                    item.process.mb = working_set(original.handle.0);
+                } else if let Some(handle) = open(item.process.pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                    && creation(handle.0) == Some(item.process.creation)
+                {
+                    item.process.eco = power(handle.0).map(|value| value.controlled_eco());
+                    item.process.priority = unsafe { GetPriorityClass(handle.0) };
+                    item.process.mb = working_set(handle.0);
+                }
             }
         }
         Ok(logs)
@@ -800,7 +848,7 @@ fn scan_running_from(snapshot: &[Process], titles: &HashMap<u32, String>) -> Vec
 }
 
 pub fn scan_running() -> io::Result<Vec<Candidate>> {
-    let snapshot = snapshot()?;
+    let snapshot = snapshot(true)?;
     let mut titles: HashMap<u32, String> = HashMap::new();
     unsafe { EnumWindows(Some(window_title), (&mut titles as *mut HashMap<u32, String>) as LPARAM) };
     Ok(scan_running_from(&snapshot, &titles))
@@ -818,7 +866,13 @@ mod tests {
         }
         assert!(derive_root(r"D:\client.exe").is_empty());
         assert!(!safe_directory(r"D:\Apps\Client\..\Other"));
+        assert!(!safe_directory(r"C:\Users\Demo\AppData\Local\Programs\Quark\Temp\scoped_dir12345\"));
+        assert!(!safe_directory(r"C:\Users\Demo\AppData\Local\Temp\MyApp\"));
         assert!(!safe_directory(&format!(r"{}\System32\Drivers", windows_root())));
+        assert_eq!(
+            derive_root(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0\app\resources\plugins\chrome\extension-host.exe"),
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0\"
+        );
         assert!(within(r"D:\Apps\CLIENT\helper.exe", r"D:\Apps\Client"));
         assert!(!within(r"D:\Apps\ClientPlus\client.exe", r"D:\Apps\Client"));
     }

@@ -120,7 +120,30 @@ impl Window {
         if resume || (self.model.config.auto_start_watcher || tray) && self.model.config.apps.iter().any(|a| a.enabled) {
             self.watch(true);
         }
-        if !tray || !self.tray { self.show(); }
+        if !tray || !self.tray {
+            self.show();
+        } else {
+            self.trim_own_memory();
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        !self.hwnd.is_null() && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+    }
+
+    fn trim_own_memory(&self) {
+        unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+    }
+
+    fn hide_to_tray(&mut self) {
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        // Release ~5 MB offscreen DIB + GDI+ canvas while hidden in tray; lazily recreated on show()
+        self.canvas = None;
+        if !self.model.game_session.active {
+            self.model.game_items.clear();
+        }
+        self.trim_own_memory();
+        self.tray_update(Some("已最小化到系统托盘，双击图标可恢复窗口。"));
     }
 
     fn update_game_detect_timer(&self) {
@@ -130,7 +153,7 @@ impl Window {
         unsafe {
             KillTimer(self.hwnd, GAME_DETECT_TIMER);
             if self.model.config.game_mode_auto_detect {
-                SetTimer(self.hwnd, GAME_DETECT_TIMER, 3000, None);
+                SetTimer(self.hwnd, GAME_DETECT_TIMER, 4000, None);
             }
         }
     }
@@ -176,15 +199,21 @@ impl Window {
     }
 
     fn pass(&mut self, only: Option<usize>, trim: bool) {
+        if only.is_none() && self.model.config.apps.iter().all(|a| !a.enabled) {
+            return;
+        }
+        let visible = self.is_visible();
         let before = self.model.config.apps.clone();
-        match self.model.eco.apply(&mut self.model.config, only, trim) {
+        match self.model.eco.apply(&mut self.model.config, only, trim, visible) {
             Ok(logs) => {
                 for log in logs { self.eco_log(&log); }
                 if before != self.model.config.apps { self.save(); }
             }
             Err(error) => self.eco_log(&format!("扫描失败：{error}")),
         }
-        self.invalidate();
+        if visible {
+            self.invalidate();
+        }
     }
 
     fn restore(&mut self, only: Option<usize>) -> RestoreResult {
@@ -255,7 +284,12 @@ impl Window {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
-    fn show(&self) {
+    fn show(&mut self) {
+        if self.model.page == Page::Eco {
+            self.refresh_eco();
+        } else if self.model.page == Page::Game && !self.model.game_session.active && self.model.game_items.is_empty() {
+            self.spawn_game_refresh();
+        }
         unsafe {
             ShowWindow(self.hwnd, if IsIconic(self.hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
             SetForegroundWindow(self.hwnd);
@@ -293,6 +327,20 @@ impl Window {
     }
 
     fn exit(&mut self) {
+        if self.model.game_session.active && !self.model.game_session.suspended_apps.is_empty() {
+            let count = self.model.game_session.suspended_apps.len();
+            let prompt = format!(
+                "当前仍处于「游戏模式」，本次关闭了 {count} 个应用。\n\n• 是(Y)：退出前重新打开这些应用并还原进程调度\n• 否(N)：仅还原进程调度直接退出（不重开应用）\n• 取消：留在嘉豪工具箱"
+            );
+            match win::message(self.hwnd, &prompt, MB_YESNOCANCEL | MB_ICONQUESTION) {
+                IDYES => {
+                    let session = std::mem::take(&mut self.model.game_session);
+                    let _ = game::exit_game_mode(session, true);
+                }
+                IDNO => {}
+                _ => return,
+            }
+        }
         let result = self.restore(None);
         if !result.failures.is_empty()
             && win::message(self.hwnd, &format!("{}\n\n仍然退出？",result.summary()), MB_YESNO | MB_ICONWARNING) != IDYES {
@@ -610,7 +658,38 @@ impl Window {
         }
 
         // Only auto-exit if the active session was auto-triggered
-        if self.model.game_session.active && !self.model.game_session.auto_triggered {
+        if self.model.game_session.active {
+            if !self.model.game_session.auto_triggered {
+                return;
+            }
+            // Ultra-light (~0.01ms fast-path when game PID is alive; ~0.2ms exe-name check if exited; zero PDH/thread)
+            let alive = game::is_tracked_game_running(
+                &self.model.game_session.game_pids,
+                self.model.game_session.game_primary_exe.as_deref(),
+                &self.model.config.game_mode_games,
+            );
+            self.process_game_poll_outcome(GamePollOutcome::StillRunning(alive));
+            return;
+        }
+
+        let has_rules = self.model.config.game_mode_games.iter().any(|r| r.enabled);
+        let auto_fs = self.model.config.game_mode_auto_detect_fullscreen;
+        if !has_rules && !auto_fs {
+            return;
+        }
+
+        // Fast-path Channel 1 (explicit game list, ~0.2ms, zero PDH, zero thread)
+        if has_rules {
+            if let Some(found) = game::detect_running_game(&self.model.config.game_mode_games, false) {
+                self.process_game_poll_outcome(GamePollOutcome::Detected(Some(found)));
+                return;
+            }
+        }
+
+        // Fast-path Channel 2 pre-check (~0.05ms): only spawn background PDH check if a real candidate is actually fullscreen!
+        if !auto_fs || game::quick_fullscreen_candidate().is_none() {
+            self.detect_candidate_key = None;
+            self.detect_hit_streak = 0;
             return;
         }
 
@@ -618,31 +697,21 @@ impl Window {
         self.game_poll_rx = Some(rx);
         let hwnd_raw = self.hwnd as usize;
         let rules = self.model.config.game_mode_games.clone();
-        if self.model.game_session.active {
-            let tracked_key = self.model.game_session.game_key.clone().unwrap_or_default();
-            thread::spawn(move || {
-                let alive = game::is_tracked_game_running(&tracked_key, &rules);
-                let _ = tx.send(GamePollOutcome::StillRunning(alive));
-                unsafe { PostMessageW(hwnd_raw as HWND, GAME_POLL_DONE, 0, 0) };
-            });
-        } else {
-            let auto_fs = self.model.config.game_mode_auto_detect_fullscreen;
-            if rules.iter().all(|r| !r.enabled) && !auto_fs {
-                self.game_poll_rx = None;
-                return;
-            }
-            thread::spawn(move || {
-                let found = game::detect_running_game(&rules, auto_fs);
-                let _ = tx.send(GamePollOutcome::Detected(found));
-                unsafe { PostMessageW(hwnd_raw as HWND, GAME_POLL_DONE, 0, 0) };
-            });
-        }
+        thread::spawn(move || {
+            let found = game::detect_running_game(&rules, true);
+            let _ = tx.send(GamePollOutcome::Detected(found));
+            unsafe { PostMessageW(hwnd_raw as HWND, GAME_POLL_DONE, 0, 0) };
+        });
     }
 
     fn handle_game_poll_done(&mut self) {
         let Some(rx) = self.game_poll_rx.as_ref() else { return; };
         let Ok(outcome) = rx.try_recv() else { return; };
         self.game_poll_rx = None;
+        self.process_game_poll_outcome(outcome);
+    }
+
+    fn process_game_poll_outcome(&mut self, outcome: GamePollOutcome) {
         if self.model.game_busy || !self.model.config.game_mode_auto_detect {
             return;
         }
@@ -655,7 +724,7 @@ impl Window {
                     self.detect_candidate_key = Some(game.key.clone());
                     self.detect_hit_streak = 1;
                 }
-                // 2 consecutive hits (~5-6s debounce) before triggering to avoid launcher/splash false positives
+                // 2 consecutive hits (~4-8s debounce) before triggering to avoid launcher/splash false positives
                 if self.detect_hit_streak >= 2 {
                     self.detect_candidate_key = None;
                     self.detect_hit_streak = 0;
@@ -810,6 +879,16 @@ impl Window {
                 self.model.offset = self.model.offset.saturating_add_signed(delta as isize)
                     .min(self.model.config.apps.len().saturating_sub(10));
             }
+            Action::EcoCopy => {
+                let text = self.model.eco_log.iter().cloned().collect::<Vec<_>>().join("\r\n");
+                if let Err(error) = copy_clipboard(self.hwnd, &text) { self.eco_log(&error.to_string()); }
+            }
+            Action::EcoClear => self.model.eco_log.clear(),
+            Action::GameCopy => {
+                let text = self.model.game_log.iter().cloned().collect::<Vec<_>>().join("\r\n");
+                if let Err(error) = copy_clipboard(self.hwnd, &text) { self.game_log(&error.to_string()); }
+            }
+            Action::GameClear => self.model.game_log.clear(),
             Action::ToggleGameMode => self.toggle_game_mode(),
             Action::GameManageList => {
                 if let Some(updated) = dialog::manage_games(self.hwnd, self.dpi, &self.model.config.game_mode_games) {
@@ -1149,7 +1228,8 @@ impl Window {
     fn tray_menu(&mut self) {
         let toggle_eco = if self.model.watching { "停止后台效率监控" } else { "开启后台效率监控" };
         let toggle_game = if self.model.game_session.active { "退出游戏模式并恢复应用" } else { "打开游戏模式" };
-        match popup(self.hwnd,&[(1,"显示嘉豪工具箱"),(2,toggle_eco),(5,toggle_game),(3,"打开防护与更新"),(0,""),(4,"退出嘉豪工具箱")]) {
+        let toggle_auto = if self.model.config.game_mode_auto_detect { "自动游戏感知：已开启（点击关闭）" } else { "自动游戏感知：已关闭（点击开启）" };
+        match popup(self.hwnd,&[(1,"显示嘉豪工具箱"),(2,toggle_eco),(5,toggle_game),(6,toggle_auto),(3,"打开防护与更新"),(0,""),(4,"退出嘉豪工具箱")]) {
             1 => self.show(),
             2 => self.action(Action::ToggleWatch),
             3 => { self.action(Action::Nav(Page::Guard)); self.show(); }
@@ -1162,6 +1242,7 @@ impl Window {
                     self.show();
                 }
             }
+            6 => self.action(Action::GameOptAutoDetect),
             _ => {}
         }
     }
@@ -1339,7 +1420,9 @@ fn handle(state: &mut Window, hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             WM_TIMER if wparam == WATCH_TIMER && state.model.watching => { state.pass(None,true); }
             WM_TIMER if wparam == FOREGROUND_TIMER => {
                 KillTimer(hwnd,FOREGROUND_TIMER);
-                if state.model.watching { state.pass(None,false); }
+                if state.model.watching && state.model.eco.is_foreground_relevant() {
+                    state.pass(None,false);
+                }
             }
             WM_TIMER if wparam == GAME_DETECT_TIMER => {
                 state.poll_auto_game_detect_tick();
@@ -1363,8 +1446,7 @@ fn handle(state: &mut Window, hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             },
             WM_CLOSE if !state.preview => {
                 if state.tray && state.model.config.minimize_to_tray_on_close {
-                    ShowWindow(hwnd, SW_HIDE);
-                    state.tray_update(Some("已最小化到系统托盘，双击图标可恢复窗口。"));
+                    state.hide_to_tray();
                 } else { state.exit(); }
             }
             WM_ENDSESSION if wparam != 0 => { state.finish(); }

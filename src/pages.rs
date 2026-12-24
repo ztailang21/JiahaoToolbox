@@ -77,6 +77,8 @@ pub enum Action {
     Select(usize),
     Enable(usize),
     EcoScrollPage(i32),
+    EcoCopy,
+    EcoClear,
     // Game Mode actions
     ToggleGameMode,
     GameManageList,
@@ -85,6 +87,8 @@ pub enum Action {
     GameSelectHeavy,
     GameToggleItem(usize),
     GameScrollPage(i32),
+    GameCopy,
+    GameClear,
     GameOptAutoDetect,
     GameOptAutoFullscreen,
     GameOptThrottleBg,
@@ -169,18 +173,23 @@ impl Model {
             );
         }
         let mut game_log = VecDeque::new();
-        let game_items = match crate::game::scan_game_candidates(&config.game_mode_close_apps, None) {
-            Ok(items) => {
-                Self::log(
-                    &mut game_log,
-                    &format!("[提示] 已扫描到 {} 个运行中应用（含内存与 GPU 专用显存占用）。", items.len()),
-                );
-                items
+        let game_items = if preview || page == Page::Game {
+            match crate::game::scan_game_candidates(&config.game_mode_close_apps, None) {
+                Ok(items) => {
+                    Self::log(
+                        &mut game_log,
+                        &format!("[提示] 已扫描到 {} 个运行中应用（含内存与 GPU 专用显存占用）。", items.len()),
+                    );
+                    items
+                }
+                Err(err) => {
+                    Self::log(&mut game_log, &format!("[警告] 扫描运行中应用失败：{err}"));
+                    Vec::new()
+                }
             }
-            Err(err) => {
-                Self::log(&mut game_log, &format!("[警告] 扫描运行中应用失败：{err}"));
-                Vec::new()
-            }
+        } else {
+            Self::log(&mut game_log, "[提示] 打开游戏模式页面时按需采样内存与显存（后台常驻零显存采样负载）。");
+            Vec::new()
         };
         let game_tune_optimized = crate::game_tune::read_system_tune_status().optimized;
         let mut guard_log = VecDeque::new();
@@ -405,7 +414,7 @@ impl View<'_> {
             if admin { Tone::Green } else { Tone::Gray },
             (!admin).then_some(Action::Elevate),
         );
-        self.c.text(Rect(798, 14, 45, 24), "v2.2.0", Font::Mono, MUTED, DT_RIGHT);
+        self.c.text(Rect(798, 14, 45, 24), "v2.2.1", Font::Mono, MUTED, DT_RIGHT);
         for (page, label, y) in [
             (Page::Overview, "总览", 68),
             (Page::Eco, "效率管理", 112),
@@ -619,7 +628,9 @@ impl View<'_> {
             ButtonStyle::Outline,
             true,
         );
-        self.text(Rect(584, 514, 236, 26), "双击应用行查看关联进程详情", Font::Small, MUTED);
+        self.text(Rect(578, 514, 134, 26), "双击应用行看详情", Font::Small, MUTED);
+        self.button(Rect(718, 516, 48, 22), "复制", Action::EcoCopy, ButtonStyle::Outline, !m.eco_log.is_empty());
+        self.button(Rect(772, 516, 48, 22), "清空", Action::EcoClear, ButtonStyle::Outline, !m.eco_log.is_empty());
         self.logs(Rect(226, 544, 594, 78), &m.eco_log);
     }
 
@@ -863,7 +874,7 @@ impl View<'_> {
         // Bottom auto-optimization strategy + log card (fits completely within y=460..636)
         self.card(Rect(212, 460, 622, 176));
         self.check_colored(
-            Rect(226, 466, 264, 20),
+            Rect(226, 465, 264, 19),
             "检测到游戏自动开启 / 退出自动恢复",
             m.config.game_mode_auto_detect,
             Action::GameOptAutoDetect,
@@ -871,7 +882,7 @@ impl View<'_> {
             idle,
         );
         self.check_colored(
-            Rect(500, 466, 320, 20),
+            Rect(500, 465, 320, 19),
             "智能探测全屏高显存 3D 游戏（免逐个登记）",
             m.config.game_mode_auto_detect_fullscreen,
             Action::GameOptAutoFullscreen,
@@ -879,7 +890,7 @@ impl View<'_> {
             idle && m.config.game_mode_auto_detect,
         );
         self.check_colored(
-            Rect(226, 488, 264, 20),
+            Rect(226, 486, 264, 19),
             "其余后台自动压至 E-Core 能效核",
             m.config.game_mode_throttle_background,
             Action::GameOptThrottleBg,
@@ -887,7 +898,7 @@ impl View<'_> {
             idle && !active,
         );
         self.check_colored(
-            Rect(500, 488, 320, 20),
+            Rect(500, 486, 320, 19),
             "游戏主进程提优（High + 解除 EcoQoS）",
             m.config.game_mode_boost_game_process,
             Action::GameOptBoostGame,
@@ -895,7 +906,7 @@ impl View<'_> {
             idle && !active,
         );
         self.check_colored(
-            Rect(226, 510, 264, 20),
+            Rect(226, 507, 264, 19),
             "退出游戏模式时自动重开已关闭应用",
             m.config.game_mode_restore_on_exit,
             Action::GameOptRestore,
@@ -903,14 +914,17 @@ impl View<'_> {
             idle,
         );
         self.check_colored(
-            Rect(500, 510, 320, 20),
+            Rect(500, 507, 320, 19),
             "临时切换高性能电源计划（用 GHelper 建议关）",
             m.config.game_mode_switch_power_plan,
             Action::GameOptPowerPlan,
             if m.config.game_mode_switch_power_plan { AMBER_TEXT } else { SECONDARY },
             idle && !active,
         );
-        self.logs(Rect(226, 536, 594, 92), &m.game_log);
+        self.text(Rect(226, 529, 320, 20), "运行日志", Font::Small, SECONDARY);
+        self.button(Rect(720, 529, 48, 20), "复制", Action::GameCopy, ButtonStyle::Outline, !m.game_log.is_empty());
+        self.button(Rect(772, 529, 48, 20), "清空", Action::GameClear, ButtonStyle::Outline, !m.game_log.is_empty());
+        self.logs(Rect(226, 552, 594, 76), &m.game_log);
     }
 
     fn draw_scrollbar(
@@ -1084,7 +1098,7 @@ impl View<'_> {
             if m.admin { ButtonStyle::SoftSuccess } else { ButtonStyle::PrimaryBlue },
             !m.admin,
         );
-        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.2.0 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
+        self.text(Rect(230, 558, 585, 22), "嘉豪工具箱 v2.2.1 · 原生 Rust (x64) 单文件零依赖 · 配置存放在 AppData", Font::Small, MUTED);
     }
 }
 

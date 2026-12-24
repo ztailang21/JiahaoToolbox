@@ -15,6 +15,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{
+        Diagnostics::ToolHelp::*,
         LibraryLoader::{GetProcAddress, LoadLibraryW},
         Threading::*,
     },
@@ -34,9 +35,10 @@ const HIGH_PERF_SCHEME_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 const MAX_SANE_VRAM_BYTES: f64 = 64.0 * 1024.0 * 1024.0 * 1024.0;
 const FULLSCREEN_VRAM_THRESHOLD_MB: f64 = 250.0;
 
-// Hardware control, GPU overlays, audio, anti-cheat, and network proxy/accelerator processes
+// Hardware control, GPU overlays, audio, anti-cheat, game platforms, and network proxy/accelerator processes
 // that must never be auto-closed or auto-throttled into E-Cores.
 const GAME_PROTECTED_EXES: &[&str] = &[
+    // Hardware control & GPU overlays
     "ghelper.exe",
     "asmonitorcontrol.exe",
     "ashotplugctrl.exe",
@@ -50,21 +52,52 @@ const GAME_PROTECTED_EXES: &[&str] = &[
     "msiafterburner.exe",
     "rtss.exe",
     "rtsshooksloader64.exe",
-    "clash-verge.exe",
-    "flclash.exe",
-    "clash.exe",
-    "mihomo.exe",
-    "v2rayn.exe",
-    "nekoray.exe",
-    "nekobox.exe",
-    "nekodrop-flclash-link.exe",
-    "uu.exe",
-    "gameviewer.exe",
     "lghub.exe",
     "lghub_agent.exe",
     "razercentral.exe",
     "audiodg.exe",
     "windhawk.exe",
+    // Network proxies & game accelerators
+    "clash-verge.exe",
+    "flclash.exe",
+    "clash.exe",
+    "mihomo.exe",
+    "v2rayn.exe",
+    "v2ray.exe",
+    "sing-box.exe",
+    "nekoray.exe",
+    "nekobox.exe",
+    "nekodrop-flclash-link.exe",
+    "uu.exe",
+    "leigod.exe",
+    "leigod_launcher.exe",
+    "leishensdk.exe",
+    "nn.exe",
+    "xunyou.exe",
+    "qiyou.exe",
+    "biubiu.exe",
+    "ak.exe",
+    "golink.exe",
+    "bohe.exe",
+    "gameviewer.exe",
+    // Game platforms & launchers (closing Steam/Epic/WeGame kills cloud sync & game DRM)
+    "steam.exe",
+    "steamwebhelper.exe",
+    "steamservice.exe",
+    "epicgameslauncher.exe",
+    "wegame.exe",
+    "tgp_daemon.exe",
+    "rail.exe",
+    "riotclientservices.exe",
+    "riotclientux.exe",
+    "hoyoplay.exe",
+    "battlenet.exe",
+    "agent.exe",
+    "eaapp.exe",
+    "eadesktop.exe",
+    "upc.exe",
+    "ubisoftconnect.exe",
+    "galaxyclient.exe",
     // Anti-cheat services & helpers
     "vgc.exe",
     "vgtray.exe",
@@ -202,8 +235,9 @@ impl std::fmt::Debug for SavedProcState {
 pub struct GameSession {
     pub active: bool,
     pub auto_triggered: bool,
-    pub game_key: Option<String>,
     pub game_name: Option<String>,
+    pub game_primary_exe: Option<String>,
+    pub game_pids: Vec<u32>,
     pub suspended_apps: Vec<SuspendedApp>,
     pub throttled_procs: Vec<SavedProcState>,
     pub boosted_procs: Vec<SavedProcState>,
@@ -412,91 +446,180 @@ fn is_foreground_fullscreen() -> (bool, u32) {
     }
 }
 
-fn rule_matches_candidate(rule: &GameRule, c: &Candidate) -> bool {
-    if !rule.enabled {
-        return false;
+fn query_pid_image_path(pid: u32) -> Option<String> {
+    let h = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut size) } == 0 || size == 0 {
+        return None;
     }
-    if !rule.install_dir.is_empty() && !c.app.install_dir.is_empty()
-        && eco::same_install_scope(&rule.install_dir, &c.app.install_dir)
-    {
-        return true;
-    }
-    if !rule.primary_exe.is_empty() {
-        if c.app.primary_exe.eq_ignore_ascii_case(&rule.primary_exe) {
-            return true;
-        }
-        if c.processes.iter().any(|m| m.process.exe.eq_ignore_ascii_case(&rule.primary_exe)) {
-            return true;
-        }
-    }
-    false
+    Some(String::from_utf16_lossy(&buf[..size as usize]))
 }
 
-/// Detects whether a registered game or a fullscreen 3D high-VRAM game is currently running.
-pub fn detect_running_game(rules: &[GameRule], auto_detect_fullscreen: bool) -> Option<DetectedGame> {
-    let candidates = eco::scan_running().ok()?;
-    let vram_by_pid = query_gpu_vram_by_pid();
+fn key_for_exe_path(exe: &str, path: &str) -> String {
+    let dir = eco::derive_root(path);
+    if let Some((pkg, pub_id)) = eco::msix_package_family(&dir) {
+        format!("msix:{pkg}__{pub_id}")
+    } else if !dir.is_empty() {
+        eco::normalize(&dir).to_lowercase()
+    } else {
+        format!("exe:{}", exe.to_ascii_lowercase())
+    }
+}
 
-    // Channel 1: Explicit user-configured game rules (highest priority, zero false positives)
-    for rule in rules {
-        if !rule.enabled {
-            continue;
+/// Ultra-fast (~0.05ms) pre-check used before ever loading PDH or spawning a poll thread.
+/// Returns `Some((pid, exe_name, full_path))` ONLY when a non-excluded user app is actually fullscreen.
+pub fn quick_fullscreen_candidate() -> Option<(u32, String, String)> {
+    let (is_fs, fg_pid) = is_foreground_fullscreen();
+    if !is_fs || fg_pid <= 4 {
+        return None;
+    }
+    let path = query_pid_image_path(fg_pid)?;
+    let exe = Path::new(&path).file_name()?.to_str()?.to_owned();
+    if is_non_game_fullscreen_app(&exe) || eco::is_os_or_protected_exe_path(&exe, &path) {
+        return None;
+    }
+    Some((fg_pid, exe, path))
+}
+
+/// Walks the kernel Toolhelp32 process name table (~0.2ms, zero OpenProcess on unmatched processes, zero PDH).
+fn find_pids_by_exe_names(targets: &[String]) -> HashMap<String, Vec<u32>> {
+    let mut out: HashMap<String, Vec<u32>> = HashMap::new();
+    if targets.is_empty() {
+        return out;
+    }
+    let want: HashSet<String> = targets.iter().map(|s| s.to_ascii_lowercase()).collect();
+    unsafe {
+        let Some(snap) = Handle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap.0, &mut entry) == 0 {
+            return out;
         }
-        if let Some(c) = candidates.iter().find(|c| rule_matches_candidate(rule, c)) {
-            let pids: Vec<u32> = c.processes.iter().map(|m| m.process.pid).collect();
-            let vram_mb: f64 = pids.iter().filter_map(|p| vram_by_pid.get(p)).copied().sum();
-            let name = if rule.display_name.is_empty() {
-                c.app.display_name.clone()
-            } else {
-                rule.display_name.clone()
-            };
-            return Some(DetectedGame {
-                key: candidate_key(c),
-                display_name: name,
-                primary_exe: c.app.primary_exe.clone(),
-                pids,
-                vram_mb,
-                via_rule: true,
-            });
+        let self_pid = GetCurrentProcessId();
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid > 4 && pid != self_pid {
+                let exe = from_wide(&entry.szExeFile).to_string_lossy().to_ascii_lowercase();
+                if want.contains(&exe) {
+                    out.entry(exe).or_default().push(pid);
+                }
+            }
+            if Process32NextW(snap.0, &mut entry) == 0 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Ultra-light game detector:
+/// - Channel 1 (explicit rules): lightweight Process32 name match (~0.2ms), ZERO PDH, ZERO EnumWindows/PE reads.
+/// - Channel 2 (fullscreen 3D): short-circuits in ~0.05ms when not fullscreen or excluded; loads PDH ONLY when a real candidate is fullscreen.
+pub fn detect_running_game(rules: &[GameRule], auto_detect_fullscreen: bool) -> Option<DetectedGame> {
+    // Channel 1: Explicit user-configured game rules (highest priority, zero false positives, zero PDH overhead)
+    let enabled_rules: Vec<&GameRule> = rules
+        .iter()
+        .filter(|r| r.enabled && !r.primary_exe.trim().is_empty())
+        .collect();
+    if !enabled_rules.is_empty() {
+        let wanted: Vec<String> = enabled_rules.iter().map(|r| r.primary_exe.clone()).collect();
+        let matched = find_pids_by_exe_names(&wanted);
+        for rule in enabled_rules {
+            let exe_lower = rule.primary_exe.to_ascii_lowercase();
+            let Some(pids) = matched.get(&exe_lower) else { continue; };
+            let mut verified_pids = Vec::new();
+            let mut sample_path = String::new();
+            for &pid in pids {
+                if let Some(p) = query_pid_image_path(pid) {
+                    if !rule.install_dir.is_empty() {
+                        let root = eco::derive_root(&p);
+                        let in_dir = p.to_lowercase().starts_with(&eco::normalize(&rule.install_dir).to_lowercase())
+                            || (!root.is_empty() && eco::same_install_scope(&rule.install_dir, &root));
+                        if !in_dir {
+                            continue;
+                        }
+                    }
+                    if sample_path.is_empty() {
+                        sample_path = p;
+                    }
+                    verified_pids.push(pid);
+                } else if rule.install_dir.is_empty() {
+                    verified_pids.push(pid);
+                }
+            }
+            if !verified_pids.is_empty() {
+                let key = if !sample_path.is_empty() {
+                    key_for_exe_path(&rule.primary_exe, &sample_path)
+                } else if !rule.install_dir.is_empty() {
+                    eco::normalize(&rule.install_dir).to_lowercase()
+                } else {
+                    format!("exe:{exe_lower}")
+                };
+                let name = if rule.display_name.is_empty() {
+                    rule.primary_exe.trim_end_matches(".exe").to_owned()
+                } else {
+                    rule.display_name.clone()
+                };
+                return Some(DetectedGame {
+                    key,
+                    display_name: name,
+                    primary_exe: rule.primary_exe.clone(),
+                    pids: verified_pids,
+                    vram_mb: 0.0,
+                    via_rule: true,
+                });
+            }
         }
     }
 
-    // Channel 2: Optional smart fullscreen 3D + high-VRAM heuristic
-    if auto_detect_fullscreen {
-        let (is_fs, fg_pid) = is_foreground_fullscreen();
-        if is_fs && fg_pid > 4 {
-            if let Some(c) = candidates.iter().find(|c| c.processes.iter().any(|m| m.process.pid == fg_pid)) {
-                if !is_non_game_fullscreen_app(&c.app.primary_exe) {
-                    let pids: Vec<u32> = c.processes.iter().map(|m| m.process.pid).collect();
-                    let vram_mb: f64 = pids.iter().filter_map(|p| vram_by_pid.get(p)).copied().sum();
-                    if vram_mb >= FULLSCREEN_VRAM_THRESHOLD_MB {
-                        return Some(DetectedGame {
-                            key: candidate_key(c),
-                            display_name: c.app.display_name.clone(),
-                            primary_exe: c.app.primary_exe.clone(),
-                            pids,
-                            vram_mb,
-                            via_rule: false,
-                        });
-                    }
-                }
-            }
+    // Channel 2: Optional smart fullscreen 3D + high-VRAM heuristic (ONLY touches PDH when a non-excluded app is actually fullscreen)
+    if auto_detect_fullscreen
+        && let Some((fg_pid, exe, path)) = quick_fullscreen_candidate()
+    {
+        let mut pids = find_pids_by_exe_names(&[exe.clone()])
+            .remove(&exe.to_ascii_lowercase())
+            .unwrap_or_else(|| vec![fg_pid]);
+        if !pids.contains(&fg_pid) {
+            pids.push(fg_pid);
+        }
+        let vram_by_pid = query_gpu_vram_by_pid();
+        let vram_mb: f64 = pids.iter().filter_map(|p| vram_by_pid.get(p)).copied().sum();
+        if vram_mb >= FULLSCREEN_VRAM_THRESHOLD_MB {
+            return Some(DetectedGame {
+                key: key_for_exe_path(&exe, &path),
+                display_name: win::friendly_name(&path, &exe),
+                primary_exe: exe,
+                pids,
+                vram_mb,
+                via_rule: false,
+            });
         }
     }
 
     None
 }
 
-/// Fast check whether the tracked game of an active auto-triggered session is still alive.
-pub fn is_tracked_game_running(game_key: &str, rules: &[GameRule]) -> bool {
-    let Ok(candidates) = eco::scan_running() else { return true; };
-    if candidates.iter().any(|c| candidate_key(c) == game_key) {
+/// Ultra-light (~0.01ms fast-path) check whether the tracked game of an active auto-triggered session is still alive.
+pub fn is_tracked_game_running(
+    tracked_pids: &[u32],
+    tracked_exe: Option<&str>,
+    rules: &[GameRule],
+) -> bool {
+    if tracked_pids.iter().any(|&pid| is_pid_alive(pid)) {
         return true;
     }
-    rules
+    let mut wanted: Vec<String> = rules
         .iter()
-        .filter(|r| r.enabled)
-        .any(|r| candidates.iter().any(|c| rule_matches_candidate(r, c)))
+        .filter(|r| r.enabled && !r.primary_exe.trim().is_empty())
+        .map(|r| r.primary_exe.clone())
+        .collect();
+    if let Some(exe) = tracked_exe.filter(|s| !s.is_empty()) {
+        wanted.push(exe.to_owned());
+    }
+    !find_pids_by_exe_names(&wanted).is_empty()
 }
 
 // ========================
@@ -806,18 +929,23 @@ pub fn enter_game_mode(
     let mut session = GameSession {
         active: true,
         auto_triggered: opts.auto_triggered,
-        game_key: detected_game.map(|g| g.key.clone()),
         game_name: detected_game.map(|g| g.display_name.clone()),
+        game_primary_exe: detected_game.map(|g| g.primary_exe.clone()),
+        game_pids: detected_game.map(|g| g.pids.clone()).unwrap_or_default(),
         ..GameSession::default()
     };
     let mut logs = Vec::new();
 
     if let Some(game) = detected_game {
+        let vram_note = if game.vram_mb >= 1.0 {
+            format!(" · 显存 {:.0} MB", game.vram_mb)
+        } else {
+            String::new()
+        };
         logs.push(format!(
-            "[识别游戏] 《{}》（{} · 显存 {:.0} MB · {}）",
+            "[识别游戏] 《{}》（{}{vram_note} · {}）",
             game.display_name,
             game.primary_exe,
-            game.vram_mb,
             if game.via_rule { "游戏清单" } else { "全屏3D自动探测" }
         ));
     }
@@ -1128,6 +1256,11 @@ mod tests {
         assert!(is_game_protected("GHelper.exe"));
         assert!(is_game_protected("EasyAntiCheat_EOS.exe"));
         assert!(is_game_protected("SGuard64.exe"));
+        assert!(is_game_protected("steam.exe"));
+        assert!(is_game_protected("steamwebhelper.exe"));
+        assert!(is_game_protected("leigod.exe"));
+        assert!(is_game_protected("leigod_launcher.exe"));
+        assert!(is_non_game_fullscreen_app("steam.exe"));
         assert!(!is_non_game_fullscreen_app("YuanShen.exe"));
         assert!(!is_non_game_fullscreen_app("Cyberpunk2077.exe"));
     }

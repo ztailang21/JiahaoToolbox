@@ -168,6 +168,10 @@ impl Config {
                 app.id = id();
                 ids.insert(app.id.clone());
             }
+            // Auto-heal polluted Temp/scoped_dir paths learned by older versions
+            if !app.install_dir.trim().is_empty() && !crate::eco::safe_directory(&app.install_dir) {
+                app.install_dir.clear();
+            }
             if !app.primary_exe.is_empty() && !contains_exe(&app.known_exes, &app.primary_exe) {
                 app.known_exes.insert(0, app.primary_exe.clone());
             }
@@ -197,6 +201,26 @@ impl Config {
             }
         }
         self.apps = merged;
+
+        // Canonicalize GameModeCloseApps (migrate legacy versioned WindowsApps paths to msix:<pkg>__<pub> and dedup)
+        let mut clean_close: Vec<String> = Vec::with_capacity(self.game_mode_close_apps.len());
+        let mut seen_close = std::collections::HashSet::new();
+        for raw in self.game_mode_close_apps.drain(..) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canonical = if let Some((pkg, pub_id)) = crate::eco::msix_package_family(trimmed) {
+                format!("msix:{pkg}__{pub_id}")
+            } else {
+                trimmed.to_lowercase()
+            };
+            if seen_close.insert(canonical.clone()) {
+                clean_close.push(canonical);
+            }
+        }
+        clean_close.sort();
+        self.game_mode_close_apps = clean_close;
 
         let mut game_ids = std::collections::HashSet::new();
         for game in &mut self.game_mode_games {
@@ -263,9 +287,9 @@ impl Store {
         match fs::read(&self.path) {
             Ok(bytes) => match Config::from_json(&bytes) {
                 Ok(mut config) => {
-                    let before_len = config.apps.len();
+                    let before = config.clone();
                     config.normalize();
-                    if !read_only && config.apps.len() != before_len {
+                    if !read_only && config != before {
                         let _ = self.save(&config);
                     }
                     return (config, None);
@@ -415,5 +439,36 @@ mod tests {
         assert!(cfg.apps[0].enabled);
         assert!(cfg.apps[0].install_dir.contains("26.1215.2850.0"));
         assert!(contains_exe(&cfg.apps[0].known_exes, "codex.exe"));
+    }
+
+    #[test]
+    fn normalize_heals_temp_dirs_and_canonicalizes_game_close_msix_keys() {
+        let mut cfg = Config {
+            apps: vec![App {
+                id: "q1".into(),
+                display_name: "夸克网盘".into(),
+                primary_exe: "QuarkCloudDrive.exe".into(),
+                install_dir: r"C:\Users\Demo\AppData\Local\Programs\Quark\Temp\scoped_dir22620_2092345402\".into(),
+                known_exes: vec!["QuarkCloudDrive.exe".into()],
+                enabled: true,
+            }],
+            game_mode_close_apps: vec![
+                r"c:\program files\windowsapps\openai.codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\".into(),
+                "msix:openai.codex__2p2nqsd0c76g0".into(),
+                r"c:\program files\windowsapps\facebook.muse_6.31.0.0_x64__8xx8rvfyw5nnt\".into(),
+                r"C:\Program Files\Google\Chrome\Application\".into(),
+            ],
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert!(cfg.apps[0].install_dir.is_empty());
+        assert_eq!(
+            cfg.game_mode_close_apps,
+            vec![
+                r"c:\program files\google\chrome\application\",
+                "msix:facebook.muse__8xx8rvfyw5nnt",
+                "msix:openai.codex__2p2nqsd0c76g0",
+            ]
+        );
     }
 }
