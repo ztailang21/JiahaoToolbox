@@ -203,16 +203,34 @@ impl Window {
             return;
         }
         let visible = self.is_visible();
+        let show_eco_metrics = visible && matches!(self.model.page, Page::Eco | Page::Overview);
+        let prev_counts = show_eco_metrics.then(|| {
+            let active = self.model.eco.matches.iter().flatten().filter(|m| m.process.eco == Some(true)).count();
+            let total: usize = self.model.eco.matches.iter().map(Vec::len).sum();
+            (active, total, self.model.eco.foreground)
+        });
         let before = self.model.config.apps.clone();
-        match self.model.eco.apply(&mut self.model.config, only, trim, visible) {
+        let had_logs = match self.model.eco.apply(&mut self.model.config, only, trim, show_eco_metrics) {
             Ok(logs) => {
+                let any = !logs.is_empty();
                 for log in logs { self.eco_log(&log); }
                 if before != self.model.config.apps { self.save(); }
+                any
             }
-            Err(error) => self.eco_log(&format!("扫描失败：{error}")),
-        }
-        if visible {
-            self.invalidate();
+            Err(error) => {
+                self.eco_log(&format!("扫描失败：{error}"));
+                true
+            }
+        };
+        if show_eco_metrics {
+            let new_counts = (
+                self.model.eco.matches.iter().flatten().filter(|m| m.process.eco == Some(true)).count(),
+                self.model.eco.matches.iter().map(Vec::len).sum::<usize>(),
+                self.model.eco.foreground,
+            );
+            if had_logs || self.model.page == Page::Eco || prev_counts != Some(new_counts) {
+                self.invalidate();
+            }
         }
     }
 

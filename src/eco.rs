@@ -221,7 +221,11 @@ fn eligible(process: &Process) -> bool {
     !protected(&process.exe) && process.creation != 0 && !process.path.is_empty() && !os_path(&process.path)
 }
 
-fn snapshot(collect_metrics: bool) -> io::Result<Vec<Process>> {
+fn snapshot_with_cache(
+    collect_metrics: bool,
+    mut cache: Option<&mut HashMap<u32, (u32, String, String, u64)>>,
+    tracked_dirs: &[String],
+) -> io::Result<Vec<Process>> {
     unsafe {
         let handle = Handle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
             .ok_or_else(io::Error::last_os_error)?;
@@ -229,30 +233,51 @@ fn snapshot(collect_metrics: bool) -> io::Result<Vec<Process>> {
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(handle.0, &mut entry) == 0 { return Err(io::Error::last_os_error()); }
         let mut result = Vec::new();
+        let mut seen_pids = HashSet::new();
         let current = GetCurrentProcessId();
         let mut path_buf = vec![0u16; 4096];
         loop {
             let pid = entry.th32ProcessID;
             if pid > 4 && pid != current {
+                seen_pids.insert(pid);
+                let parent = entry.th32ParentProcessID;
                 let exe = win::from_wide(&entry.szExeFile).to_string_lossy().into_owned();
                 let mut process = Process {
-                    pid, parent: entry.th32ParentProcessID,
-                    exe,
+                    pid, parent, exe,
                     ..Process::default()
                 };
-                if !protected(&process.exe)
-                    && let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-                {
-                    let mut size = path_buf.len() as u32;
-                    if QueryFullProcessImageNameW(handle.0, 0, path_buf.as_mut_ptr(), &mut size) != 0 {
-                        process.path = String::from_utf16_lossy(&path_buf[..size as usize]);
-                    }
-                    if !process.path.is_empty() && !os_path(&process.path) {
-                        process.creation = creation(handle.0).unwrap_or_default();
-                        if collect_metrics {
-                            process.priority = GetPriorityClass(handle.0);
-                            process.mb = working_set(handle.0);
-                            process.eco = power(handle.0).map(|state| state.controlled_eco());
+                if !protected(&process.exe) {
+                    let cached_unrelated = if !collect_metrics {
+                        cache.as_deref().and_then(|c| c.get(&pid)).and_then(|(cp, cexe, cpath, ctime)| {
+                            if *cp == parent && cexe.eq_ignore_ascii_case(&process.exe)
+                                && !tracked_dirs.iter().any(|d| within(cpath, d))
+                            {
+                                Some((cpath.clone(), *ctime))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((cpath, ctime)) = cached_unrelated {
+                        process.path = cpath;
+                        process.creation = ctime;
+                    } else if let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                        let mut size = path_buf.len() as u32;
+                        if QueryFullProcessImageNameW(handle.0, 0, path_buf.as_mut_ptr(), &mut size) != 0 {
+                            process.path = String::from_utf16_lossy(&path_buf[..size as usize]);
+                        }
+                        if !process.path.is_empty() && !os_path(&process.path) {
+                            process.creation = creation(handle.0).unwrap_or_default();
+                            if collect_metrics {
+                                process.priority = GetPriorityClass(handle.0);
+                                process.mb = working_set(handle.0);
+                                process.eco = power(handle.0).map(|state| state.controlled_eco());
+                            }
+                        }
+                        if let Some(c) = cache.as_deref_mut() {
+                            c.insert(pid, (parent, process.exe.clone(), process.path.clone(), process.creation));
                         }
                     }
                 }
@@ -261,10 +286,17 @@ fn snapshot(collect_metrics: bool) -> io::Result<Vec<Process>> {
             if Process32NextW(handle.0, &mut entry) == 0 {
                 let error = GetLastError();
                 if error != ERROR_NO_MORE_FILES { return Err(io::Error::from_raw_os_error(error as i32)); }
+                if let Some(c) = cache {
+                    c.retain(|pid, _| seen_pids.contains(pid));
+                }
                 return Ok(result);
             }
         }
     }
+}
+
+fn snapshot(collect_metrics: bool) -> io::Result<Vec<Process>> {
+    snapshot_with_cache(collect_metrics, None, &[])
 }
 
 pub fn is_os_or_protected_exe_path(exe: &str, path: &str) -> bool {
@@ -437,6 +469,8 @@ pub struct Eco {
     last_foreground: HashMap<String, Instant>,
     last_trim: HashMap<u32, (u64, Instant)>,
     denied_pids: HashMap<u32, u64>,
+    // Cache (parent_pid, exe, path, creation) for unrelated background PIDs to avoid 150+ OpenProcess calls every 4s
+    path_cache: HashMap<u32, (u32, String, String, u64)>,
     pub matches: Vec<Vec<Match>>,
     pub foreground: Option<usize>,
 }
@@ -487,7 +521,13 @@ impl Eco {
     }
 
     pub fn apply(&mut self, config: &mut Config, only: Option<usize>, trim: bool, collect_ui_metrics: bool) -> io::Result<Vec<String>> {
-        let snapshot = snapshot(false)?;
+        let tracked_dirs: Vec<String> = config
+            .apps
+            .iter()
+            .filter(|a| a.enabled && !a.install_dir.is_empty())
+            .map(|a| a.install_dir.clone())
+            .collect();
+        let snapshot = snapshot_with_cache(false, Some(&mut self.path_cache), &tracked_dirs)?;
         let mut logs = Vec::new();
         let mut matches = match_apps(config, &snapshot, &mut logs);
         self.foreground = foreground(&snapshot, &matches, foreground_pid());
