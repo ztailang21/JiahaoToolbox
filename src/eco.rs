@@ -33,6 +33,49 @@ fn protected(exe: &str) -> bool {
     PROTECTED.iter().chain(SECURITY).any(|name| name.eq_ignore_ascii_case(exe))
 }
 
+pub fn is_protected_exe(exe: &str) -> bool {
+    protected(exe)
+}
+
+/// Returns true ONLY when `dir` is an absolute path on an online drive that no longer exists on disk.
+/// Protects unplugged external drives and non-admin WindowsApps/MSIX read restrictions from false positives.
+pub fn is_uninstalled_dir(dir: &str) -> bool {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = normalize(trimmed);
+    let path = Path::new(&normalized);
+    if !path.is_absolute() {
+        return false;
+    }
+    // Check drive root exists first (never prune apps on unplugged removable/external drives)
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+        let drive_root = &normalized[..3];
+        if !Path::new(drive_root).is_dir() {
+            return false;
+        }
+    }
+    if let Some((pkg, pub_id)) = msix_package_family(&normalized) {
+        if path.exists() {
+            return false;
+        }
+        // Store apps change version folder names on update; only treat as uninstalled if we can read
+        // WindowsApps and confirm zero folders match this package family.
+        let lower = normalized.to_lowercase();
+        let Some(idx) = lower.find(r"\windowsapps\") else { return false; };
+        let wa_root = &normalized[..idx + r"\windowsapps\".len()];
+        let Ok(entries) = std::fs::read_dir(wa_root) else { return false; };
+        let still_installed = entries.flatten().any(|e| {
+            msix_package_family(&e.path().to_string_lossy())
+                .is_some_and(|(p, pub2)| p == pkg && pub2 == pub_id)
+        });
+        return !still_installed;
+    }
+    !path.exists()
+}
+
 pub fn normalize(dir: &str) -> String {
     let dir = dir.trim().replace('/', "\\");
     if dir.is_empty() { String::new() } else { format!("{}\\", dir.trim_end_matches('\\')) }
@@ -905,6 +948,11 @@ mod tests {
             assert_eq!(derive_root(&format!(r"D:\Apps\Client\{version}\client.exe")), "D:\\Apps\\Client\\");
         }
         assert!(derive_root(r"D:\client.exe").is_empty());
+        assert!(is_protected_exe("MpDefenderCoreService.exe"));
+        assert!(!is_protected_exe("windhawk.exe"));
+        assert!(!is_uninstalled_dir(""));
+        assert!(!is_uninstalled_dir(r"Z:\NonExistentExternalDrive\Game\"));
+        assert!(is_uninstalled_dir(r"C:\__JiahaoToolbox_Definitely_Uninstalled_Dir_987654__\"));
         assert!(!safe_directory(r"D:\Apps\Client\..\Other"));
         assert!(!safe_directory(r"C:\Users\Demo\AppData\Local\Programs\Quark\Temp\scoped_dir12345\"));
         assert!(!safe_directory(r"C:\Users\Demo\AppData\Local\Temp\MyApp\"));

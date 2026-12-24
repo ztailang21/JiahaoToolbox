@@ -163,14 +163,26 @@ impl Config {
 
     fn normalize(&mut self) {
         let mut ids = std::collections::HashSet::new();
+        // Drop dead entries for OS/security-protected executables (e.g. legacy MpDefenderCoreService.exe)
+        self.apps.retain(|app| !crate::eco::is_protected_exe(&app.primary_exe));
+        // Auto-prune uninstalled non-preset apps (and reset preset install_dir if uninstalled so it can re-learn later)
+        self.apps.retain_mut(|app| {
+            if !app.install_dir.trim().is_empty() && !crate::eco::safe_directory(&app.install_dir) {
+                app.install_dir.clear();
+            }
+            if !app.install_dir.trim().is_empty() && crate::eco::is_uninstalled_dir(&app.install_dir) {
+                if app.id.starts_with("preset_") {
+                    app.install_dir.clear();
+                    return true;
+                }
+                return false;
+            }
+            true
+        });
         for app in &mut self.apps {
             if app.id.trim().is_empty() || !ids.insert(app.id.to_ascii_lowercase()) {
                 app.id = id();
                 ids.insert(app.id.clone());
-            }
-            // Auto-heal polluted Temp/scoped_dir paths learned by older versions
-            if !app.install_dir.trim().is_empty() && !crate::eco::safe_directory(&app.install_dir) {
-                app.install_dir.clear();
             }
             if !app.primary_exe.is_empty() && !contains_exe(&app.known_exes, &app.primary_exe) {
                 app.known_exes.insert(0, app.primary_exe.clone());
@@ -222,6 +234,8 @@ impl Config {
         clean_close.sort();
         self.game_mode_close_apps = clean_close;
 
+        self.game_mode_games
+            .retain(|g| g.install_dir.trim().is_empty() || !crate::eco::is_uninstalled_dir(&g.install_dir));
         let mut game_ids = std::collections::HashSet::new();
         for game in &mut self.game_mode_games {
             if game.id.trim().is_empty() || !game_ids.insert(game.id.to_ascii_lowercase()) {
@@ -444,14 +458,32 @@ mod tests {
     #[test]
     fn normalize_heals_temp_dirs_and_canonicalizes_game_close_msix_keys() {
         let mut cfg = Config {
-            apps: vec![App {
-                id: "q1".into(),
-                display_name: "夸克网盘".into(),
-                primary_exe: "QuarkCloudDrive.exe".into(),
-                install_dir: r"C:\Users\Demo\AppData\Local\Programs\Quark\Temp\scoped_dir22620_2092345402\".into(),
-                known_exes: vec!["QuarkCloudDrive.exe".into()],
-                enabled: true,
-            }],
+            apps: vec![
+                App {
+                    id: "q1".into(),
+                    display_name: "夸克网盘".into(),
+                    primary_exe: "QuarkCloudDrive.exe".into(),
+                    install_dir: r"C:\Users\Demo\AppData\Local\Programs\Quark\Temp\scoped_dir22620_2092345402\".into(),
+                    known_exes: vec!["QuarkCloudDrive.exe".into()],
+                    enabled: true,
+                },
+                App {
+                    id: "def1".into(),
+                    display_name: "Defender".into(),
+                    primary_exe: "MpDefenderCoreService.exe".into(),
+                    install_dir: String::new(),
+                    known_exes: vec!["MpDefenderCoreService.exe".into()],
+                    enabled: true,
+                },
+                App {
+                    id: "gone1".into(),
+                    display_name: "GoneApp".into(),
+                    primary_exe: "gone.exe".into(),
+                    install_dir: r"C:\__JiahaoToolbox_Definitely_Uninstalled_Dir_987654__\".into(),
+                    known_exes: vec!["gone.exe".into()],
+                    enabled: true,
+                },
+            ],
             game_mode_close_apps: vec![
                 r"c:\program files\windowsapps\openai.codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\".into(),
                 "msix:openai.codex__2p2nqsd0c76g0".into(),
@@ -461,6 +493,8 @@ mod tests {
             ..Config::default()
         };
         cfg.normalize();
+        assert_eq!(cfg.apps.len(), 1);
+        assert_eq!(cfg.apps[0].primary_exe, "QuarkCloudDrive.exe");
         assert!(cfg.apps[0].install_dir.is_empty());
         assert_eq!(
             cfg.game_mode_close_apps,

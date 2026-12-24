@@ -195,6 +195,34 @@ impl Window {
     fn refresh_eco(&mut self) {
         if let Err(error) = self.model.eco.refresh(&self.model.config) {
             self.eco_log(&format!("进程状态刷新失败：{error}"));
+            return;
+        }
+        // Auto-prune apps whose install directory disappeared after uninstall (with zero running processes)
+        let mut removed = Vec::new();
+        let mut i = 0usize;
+        while i < self.model.config.apps.len() {
+            let running = self.model.eco.matches.get(i).is_some_and(|m| !m.is_empty());
+            let app = &mut self.model.config.apps[i];
+            if !running && !app.install_dir.trim().is_empty() && eco::is_uninstalled_dir(&app.install_dir) {
+                if app.id.starts_with("preset_") {
+                    app.install_dir.clear();
+                    i += 1;
+                } else {
+                    removed.push(app.display_name.clone());
+                    self.model.config.apps.remove(i);
+                    if i < self.model.eco.matches.len() {
+                        self.model.eco.matches.remove(i);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if !removed.is_empty() {
+            self.model.selected = None;
+            self.model.offset = self.model.offset.min(self.model.config.apps.len().saturating_sub(10));
+            self.save();
+            self.eco_log(&format!("[自动清理] 已移除已卸载应用：{}", removed.join("、")));
         }
     }
 
